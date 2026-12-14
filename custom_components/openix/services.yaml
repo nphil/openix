@@ -26,3 +26,26 @@ renew_certificate:
       default: true
       selector:
         boolean:
+
+send_attribute:
+  name: Send raw attribute (advanced)
+  description: Send a single Winix C545 A211 attribute/value pair directly to a connected purifier over local mTLS.
+  fields:
+    entity_id:
+      name: Purifier entity
+      required: true
+      selector:
+        entity:
+          domain: fan
+    attribute:
+      name: Attribute key
+      description: Winix attribute code (e.g. A02, A03, A04, A07, A21).
+      required: true
+      selector:
+        text:
+    value:
+      name: Attribute value
+      description: String value to send (e.g. "0", "1", "01").
+      required: true
+      selector:
+        text:
