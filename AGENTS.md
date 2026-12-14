@@ -10,7 +10,7 @@
 | :--- | :--- |
 | `hacs.json` | HACS integration manifest (`homeassistant >= 2025.2.0`) |
 | `custom_components/openix/` | Self-contained HA integration (`requirements: []`): in-process TLS 1.2 mTLS MQTT 3.1.1 broker (`mqtt_server.py`), on-demand local HTTPS `/auth` (`auth_server.py`), certificate & Local Device CA manager (`certs.py`, `acme.py`), guided `/openix/pair` & `/openix/pair.py` wizard (`provisioning.py`, `config_flow.py`), entities (`fan.py`, `switch.py`, `sensor.py`, `binary_sensor.py`), brand assets (`brand/`), and animated Lovelace card (`www/openix-card.js`) |
-| `relay/` | Stateless Docker certificate relay for zero-AWS onboarding (`u-<sha256(pubkey)[:12]>.<base_domain>`, private keys never leave HA) |
+| `relay/` | Stateless certificate relay for zero-AWS onboarding (`u-<sha256(pubkey)[:12]>.<base_domain>`, private keys never leave HA): zero-dependency Cloudflare Worker (`relay/worker/`) and Docker option (`relay/server.py`) |
 | `tests/` | Automated unit & loopback TLS 1.2 + mTLS end-to-end tests (`pytest`) |
 | `README.md` | Public overview, HACS install, 3 cert modes, pairing guide, and card docs |
 | `docs/protocol.md` | Verified GEN2 SoftAP (`DP0100`–`DP0400`), local `/auth`, TLS 1.2, and MQTT (`A100`–`A240`/`A211`) wire reference |
@@ -23,6 +23,7 @@
 
 ```bash
 uv run --with pytest --with aiohttp --with cryptography pytest -v tests/
+node relay/worker/test_worker.mjs
 python3 tools/softap_provision.py --self-test
 node --check custom_components/openix/www/openix-card.js
 node --check tools/lan/broker.mjs

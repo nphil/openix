@@ -117,7 +117,11 @@ show_filter: true
 
 ## Self-Hosting the Certificate Relay (Optional)
 
-Want to run your own zero-AWS relay for family or friends on your own domain? A self-contained, stateless Docker service is included in [`relay/`](relay/). Each client's subdomain (`u-<sha256(pubkey)[:12]>.<base_domain>`) is cryptographically bound to its Ed25519 public key — no user database and no user private keys ever touch the relay.
+Want to run your own zero-AWS relay for family or friends on your own domain? Two self-contained, stateless options are included in [`relay/`](relay/):
+- **Cloudflare Worker (`relay/worker/` — recommended):** Zero-dependency ES module running on Cloudflare's free tier (`$0/month`) with zero servers, zero open ports, and automatic custom-domain TLS (`wrangler.toml`).
+- **Docker Container (`relay/Dockerfile`):** Lightweight Python `aiohttp` container if you prefer self-hosting behind your own reverse proxy.
+
+In both deployments, each client's subdomain (`u-<sha256(pubkey)[:12]>.<base_domain>`) is cryptographically bound to its Ed25519 public key — no user database and no user private keys ever touch the relay.
 
 ---
 
