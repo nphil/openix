@@ -35,6 +35,7 @@ from .const import (
 from .hub import OpenixHub
 from .provisioning import (
     OpenixPairPageView,
+    OpenixPairPs1View,
     OpenixPairScriptView,
     OpenixPairStatusView,
 )
@@ -61,6 +62,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         hass.http.register_view(OpenixPairPageView())
         hass.http.register_view(OpenixPairStatusView())
         hass.http.register_view(OpenixPairScriptView())
+        hass.http.register_view(OpenixPairPs1View())
     return True
 
 

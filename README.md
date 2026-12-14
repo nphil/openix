@@ -62,19 +62,25 @@ Openix solves this cleanly:
 
 ---
 
-## Guided Purifier Pairing (No Winix App Needed)
+## Guided Purifier Pairing (No Winix App, Nothing to Install)
 
-Repeat for as many C545 purifiers as you own:
+Repeat for as many C545 purifiers as you own using any **Mac, Windows, or Linux computer with Wi-Fi** (phone browsers cannot open raw TCP connections to the purifier's setup hotspot):
 
 1. In Home Assistant, go to **Settings → Devices & Services → Openix → Configure → Pair a New Winix C545 Purifier**.
-2. Open the guided pairing page shown (`http://<your-ha-ip>:8123/openix/pair`) or copy the one-line download command to grab the pre-configured, zero-dependency `openix_pair.py` script.
+2. While on your home Wi-Fi, save the pre-configured zero-install helper shown by the wizard:
+   - **Mac / Linux (Terminal):** `curl -fsSL http://<your-ha>/openix/pair.py -o openix_pair.py`
+   - **Windows (PowerShell — no Python required):** `irm http://<your-ha>/openix/pair.ps1 -OutFile openix_pair.ps1`
 3. Hold the **Wi-Fi** button on your Winix C545 for 3 seconds until the light blinks.
-4. Connect your computer or phone to the **`WINIX SMART`** Wi-Fi network and run:
+4. Connect your computer to the **`WINIX SMART`** Wi-Fi network and run:
    ```bash
+   # Mac / Linux:
    python3 openix_pair.py
+
+   # Windows PowerShell:
+   powershell -ExecutionPolicy Bypass -File .\openix_pair.ps1
    ```
-   The script automatically detects your purifier's MAC address, scans nearby 2.4 GHz Wi-Fi networks, lets you pick yours from a numbered list, and configures your local Home Assistant endpoints.
-5. Reconnect to your home Wi-Fi. Within ~20–35 seconds, the purifier downloads its 25-year local mTLS certificate from Home Assistant, turns its Wi-Fi light solid, and appears automatically in Home Assistant!
+   The helper automatically detects your purifier's MAC address, scans nearby 2.4 GHz Wi-Fi networks, lets you pick yours from a numbered list, and sends your local Home Assistant endpoints.
+5. Reconnect your computer to home Wi-Fi. Within ~20–35 seconds, the purifier downloads its 25-year local mTLS certificate from Home Assistant, turns its Wi-Fi light solid, and appears automatically in Home Assistant!
 
 > **Note on ports:** Openix automatically picks a free local mTLS MQTT port (default `8894`, well clear of Mosquitto's `1883`/`8883`/`8884`) and pre-checks both ports before setup finishes. During the temporary pairing window, Openix listens on TLS port `443` by default (configurable under **Hub Ports & Certificate Status**) and closes automatically once you finish pairing.
 

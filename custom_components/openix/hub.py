@@ -181,32 +181,30 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
     expected = expected_ip or detect_local_ipv4()
     gateway = detect_default_gateway_ipv4()
 
-    # 1. Direct query to LAN gateway/router DNS avoids hassio_dns's 30-min NXDOMAIN cache
+    # 1. Direct query to LAN gateway/router DNS avoids hassio_dns's 30-min NXDOMAIN cache.
+    #    Only short-circuit on a match; if the gateway doesn't have the record (e.g. user
+    #    runs Pi-hole or AdGuard Home on a separate IP), fall through to the system resolver.
+    gw_note: str | None = None
     if gateway:
         try:
             rcode, ips = await asyncio.to_thread(_query_udp_dns_a, hostname, gateway)
-            if ips:
+            if expected in ips:
                 return DnsCheckResult(
                     hostname=hostname,
                     resolved_ips=ips,
                     expected_ip=expected,
-                    matches_ha=expected in ips,
+                    matches_ha=True,
                     resolver_used=f"router ({gateway})",
                     error=None,
                 )
-            if rcode == 3:
-                return DnsCheckResult(
-                    hostname=hostname,
-                    resolved_ips=[],
-                    expected_ip=expected,
-                    matches_ha=False,
-                    resolver_used=f"router ({gateway})",
-                    error=f"Router {gateway} returned NXDOMAIN (record not added yet)",
-                )
+            if ips:
+                gw_note = f"Router {gateway} returned {', '.join(ips)}"
+            elif rcode == 3:
+                gw_note = f"Router {gateway} returned NXDOMAIN"
         except OSError:
             pass
 
-    # 2. Fallback to system resolver
+    # 2. Fallback to system resolver (covers Pi-hole, AdGuard Home, custom DNS servers)
     loop = asyncio.get_running_loop()
     try:
         infos = await asyncio.wait_for(
@@ -221,7 +219,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
             expected_ip=expected,
             matches_ha=False,
             resolver_used="system",
-            error="DNS lookup timed out",
+            error=gw_note or "DNS lookup timed out",
         )
     except OSError as err:
         return DnsCheckResult(
@@ -230,7 +228,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
             expected_ip=expected,
             matches_ha=False,
             resolver_used="system",
-            error=str(err),
+            error=gw_note or str(err),
         )
 
     return DnsCheckResult(
@@ -239,7 +237,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
         expected_ip=expected,
         matches_ha=expected in ips,
         resolver_used="system",
-        error=None if ips else "No IPv4 A record returned",
+        error=None if ips else (gw_note or "No IPv4 A record returned"),
     )
 
 

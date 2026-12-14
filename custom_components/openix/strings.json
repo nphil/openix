@@ -87,7 +87,7 @@
       },
       "pair_purifier": {
         "title": "Guided Winix C545 Pairing Wizard",
-        "description": "**Status:** {status_summary}\n\n**1.** Open the guided pairing page in your browser: `{pair_url}`\n*(or run on any Mac/Linux/Windows/Termux machine while on home Wi-Fi to download the pre-configured script:)*\n`{script_cmd}`\n\n**2.** Hold the **Wi-Fi** button on your C545 for 3 seconds until it blinks.\n**3.** Join the `WINIX SMART` Wi-Fi network and run `python3 openix_pair.py`.\n**4.** Reconnect to home Wi-Fi — your purifier will connect automatically within ~30 seconds.\n\n**Live Pairing Log:**\n```\n{pairing_log}\n```\nError detail: {error_detail}",
+        "description": "**Status:** {status_summary}\n\n*Run this on any **Mac, Windows, or Linux computer with Wi-Fi** (nothing to install). Phone browsers cannot open raw TCP connections to the purifier's setup hotspot — keep this screen open on your phone to watch live progress!*\n\n**1. Save the helper while on home Wi-Fi:**\n- **Mac / Linux (Terminal):** `{mac_cmd}`\n- **Windows (PowerShell):** `{win_cmd}`\n*(Or open `{pair_url}` in a computer browser)*\n\n**2. Pair the purifier:**\n- Hold the **Wi-Fi** button on your C545 for 3 seconds until it blinks.\n- Join the `WINIX SMART` Wi-Fi network on your computer.\n- Run `python3 openix_pair.py` (Mac/Linux) or `powershell -ExecutionPolicy Bypass -File .\\openix_pair.ps1` (Windows).\n- Pick your 2.4 GHz home Wi-Fi, then reconnect your computer to home Wi-Fi.\n\n**Live Pairing Log:**\n```\n{pairing_log}\n```\nError detail: {error_detail}",
         "data": {
           "action": "Next step"
         }
