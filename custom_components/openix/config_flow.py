@@ -49,7 +49,13 @@ from .const import (
     PAIR_PAGE_PATH,
     PAIR_SCRIPT_PATH,
 )
-from .hub import OpenixHub, async_check_dns, detect_local_ipv4
+from .hub import (
+    OpenixHub,
+    async_check_dns,
+    check_port_available,
+    detect_local_ipv4,
+    pick_free_port,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -109,6 +115,38 @@ async def _get_cert_store(hass: HomeAssistant) -> OpenixCertStore:
     return store
 
 
+def _validate_ports(
+    mqtt_port: int,
+    auth_port: int,
+    *,
+    active_mqtt_port: int | None = None,
+    active_auth_port: int | None = None,
+) -> tuple[str | None, str]:
+    """Verify requested ports are distinct and bindable on this Home Assistant host."""
+    if mqtt_port == auth_port:
+        return (
+            "ports_identical",
+            f"MQTT port ({mqtt_port}) and pairing port ({auth_port}) must be different.",
+        )
+    if mqtt_port != active_mqtt_port:
+        ok, err = check_port_available(mqtt_port)
+        if not ok:
+            suggested = pick_free_port(max(DEFAULT_MQTT_PORT, mqtt_port + 1))
+            return (
+                "mqtt_port_busy",
+                f"Port {mqtt_port} is already in use on Home Assistant ({err}). "
+                f"Try free port {suggested}.",
+            )
+    if auth_port != active_auth_port:
+        ok, err = check_port_available(auth_port)
+        if not ok:
+            return (
+                "auth_port_busy",
+                f"Pairing port {auth_port} is already in use on Home Assistant ({err}).",
+            )
+    return None, ""
+
+
 class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
     """Guided initial setup wizard for the Openix local hub."""
 
@@ -117,7 +155,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._cert_mode: str = CERT_MODE_RELAY
         self._broker_host: str = ""
-        self._mqtt_port: int = DEFAULT_MQTT_PORT
+        self._mqtt_port: int = pick_free_port(DEFAULT_MQTT_PORT)
         self._auth_port: int = DEFAULT_AUTH_PORT
         self._relay_url: str = DEFAULT_RELAY_URL
         self._acme_directory: str = ""
@@ -156,20 +194,25 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             self._relay_url = str(user_input.get(CONF_RELAY_URL, DEFAULT_RELAY_URL)).strip().rstrip("/")
             self._mqtt_port = int(user_input.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
             self._auth_port = int(user_input.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
-            try:
-                store = await _get_cert_store(self.hass)
-                session = async_get_clientsession(self.hass)
-                result = await store.async_provision_relay(session, self._relay_url)
-                self._broker_host = result.hostname
-                return await self.async_step_dns_check()
-            except CertProvisionError as err:
-                err_key, detail = _format_cert_error(err)
-                errors["base"] = err_key
-                _LOGGER.warning("Openix Quick Setup relay failed: %s", err)
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = "cert_error"
-                detail = str(err)
-                _LOGGER.exception("Unexpected error during Openix relay setup")
+            port_err, port_detail = _validate_ports(self._mqtt_port, self._auth_port)
+            if port_err:
+                errors["base"] = port_err
+                detail = port_detail
+            else:
+                try:
+                    store = await _get_cert_store(self.hass)
+                    session = async_get_clientsession(self.hass)
+                    result = await store.async_provision_relay(session, self._relay_url)
+                    self._broker_host = result.hostname
+                    return await self.async_step_dns_check()
+                except CertProvisionError as err:
+                    err_key, detail = _format_cert_error(err)
+                    errors["base"] = err_key
+                    _LOGGER.warning("Openix Quick Setup relay failed: %s", err)
+                except Exception as err:  # noqa: BLE001
+                    errors["base"] = "cert_error"
+                    detail = str(err)
+                    _LOGGER.exception("Unexpected error during Openix relay setup")
 
         return self.async_show_form(
             step_id="relay",
@@ -205,22 +248,27 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             self._broker_host = host
             self._acme_directory = directory
 
-            try:
-                store = await _get_cert_store(self.hass)
-                session = async_get_clientsession(self.hass)
-                result = await store.async_provision_aws_acme(
-                    session, host, directory, eab_kid=eab_kid, eab_hmac=eab_hmac
-                )
-                self._broker_host = result.hostname
-                return await self.async_step_dns_check()
-            except CertProvisionError as err:
-                err_key, detail = _format_cert_error(err)
-                errors["base"] = err_key
-                _LOGGER.warning("Openix AWS ACME setup failed for %s: %s", host, err)
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = "cert_error"
-                detail = str(err)
-                _LOGGER.exception("Unexpected error during Openix AWS ACME setup")
+            port_err, port_detail = _validate_ports(self._mqtt_port, self._auth_port)
+            if port_err:
+                errors["base"] = port_err
+                detail = port_detail
+            else:
+                try:
+                    store = await _get_cert_store(self.hass)
+                    session = async_get_clientsession(self.hass)
+                    result = await store.async_provision_aws_acme(
+                        session, host, directory, eab_kid=eab_kid, eab_hmac=eab_hmac
+                    )
+                    self._broker_host = result.hostname
+                    return await self.async_step_dns_check()
+                except CertProvisionError as err:
+                    err_key, detail = _format_cert_error(err)
+                    errors["base"] = err_key
+                    _LOGGER.warning("Openix AWS ACME setup failed for %s: %s", host, err)
+                except Exception as err:  # noqa: BLE001
+                    errors["base"] = "cert_error"
+                    detail = str(err)
+                    _LOGGER.exception("Unexpected error during Openix AWS ACME setup")
 
         return self.async_show_form(
             step_id="aws_acme",
@@ -259,18 +307,23 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             self._auth_port = int(user_input.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
             self._broker_host = host
 
-            try:
-                store = await _get_cert_store(self.hass)
-                await store.async_install_manual_cert(host, cert_pem, key_pem)
-                return await self.async_step_dns_check()
-            except CertProvisionError as err:
-                err_key, detail = _format_cert_error(err)
-                errors["base"] = err_key
-                _LOGGER.warning("Openix manual certificate check failed for %s: %s", host, err)
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = "cert_error"
-                detail = str(err)
-                _LOGGER.exception("Unexpected error during Openix manual cert setup")
+            port_err, port_detail = _validate_ports(self._mqtt_port, self._auth_port)
+            if port_err:
+                errors["base"] = port_err
+                detail = port_detail
+            else:
+                try:
+                    store = await _get_cert_store(self.hass)
+                    await store.async_install_manual_cert(host, cert_pem, key_pem)
+                    return await self.async_step_dns_check()
+                except CertProvisionError as err:
+                    err_key, detail = _format_cert_error(err)
+                    errors["base"] = err_key
+                    _LOGGER.warning("Openix manual certificate check failed for %s: %s", host, err)
+                except Exception as err:  # noqa: BLE001
+                    errors["base"] = "cert_error"
+                    detail = str(err)
+                    _LOGGER.exception("Unexpected error during Openix manual cert setup")
 
         return self.async_show_form(
             step_id="manual",
@@ -298,13 +351,20 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_dns_check(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Step 3: Verify local router DNS points the broker hostname to Home Assistant."""
+        """Step 3: Verify local router DNS points the broker hostname to Home Assistant.
+
+        Avoids querying DNS on the initial render so hassio_dns does not cache a negative
+        NXDOMAIN before the user has had a chance to add the router record.
+        """
         ha_ip = detect_local_ipv4()
-        dns = await async_check_dns(self._broker_host, expected_ip=ha_ip)
         errors: dict[str, str] = {}
+        dns_status = (
+            "Add the record above in your router first, then tap Submit to verify it live."
+        )
 
         if user_input is not None:
             skip_dns = bool(user_input.get("skip_dns_check", False))
+            dns = await async_check_dns(self._broker_host, expected_ip=ha_ip)
             if dns.matches_ha or skip_dns:
                 return self.async_create_entry(
                     title=f"Openix ({self._broker_host})",
@@ -320,22 +380,19 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
                     },
                 )
             errors["base"] = "dns_mismatch"
-
-        if dns.matches_ha:
-            dns_status = f"Verified: {self._broker_host} resolves to {ha_ip}"
-        elif dns.resolved_ips:
-            dns_status = (
-                f"Currently resolves to {', '.join(dns.resolved_ips)} "
-                f"(expected Home Assistant IP {ha_ip})"
-            )
-        else:
-            dns_status = f"Not resolving yet ({dns.error or 'no record'})"
+            if dns.resolved_ips:
+                dns_status = (
+                    f"Checked via {dns.resolver_used}: resolved to {', '.join(dns.resolved_ips)} "
+                    f"(expected Home Assistant IP {ha_ip})"
+                )
+            else:
+                dns_status = f"Checked via {dns.resolver_used}: {dns.error or 'no record yet'}"
 
         return self.async_show_form(
             step_id="dns_check",
             data_schema=vol.Schema(
                 {
-                    vol.Optional("skip_dns_check", default=dns.matches_ha): bool,
+                    vol.Optional("skip_dns_check", default=False): bool,
                 }
             ),
             errors=errors,
@@ -460,7 +517,18 @@ class OpenixOptionsFlow(OptionsFlow):
             new_mqtt = int(user_input[CONF_MQTT_PORT])
             new_auth = int(user_input[CONF_AUTH_PORT])
             renew_now = bool(user_input.get("renew_now", False))
-            if renew_now and hub is not None:
+            active_mqtt = hub.mqtt_port if (hub and hub.mqtt_server.is_running) else None
+            active_auth = hub.auth_port if (hub and hub.pairing_active) else None
+            port_err, port_detail = _validate_ports(
+                new_mqtt,
+                new_auth,
+                active_mqtt_port=active_mqtt,
+                active_auth_port=active_auth,
+            )
+            if port_err:
+                errors["base"] = port_err
+                detail = port_detail
+            elif renew_now and hub is not None:
                 try:
                     await hub.async_renew_certificate(force=True)
                 except CertProvisionError as err:
@@ -472,7 +540,7 @@ class OpenixOptionsFlow(OptionsFlow):
             if not errors:
                 old_mqtt = int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
                 old_auth = int(current.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
-                if new_mqtt == old_mqtt and new_auth == old_auth:
+                if new_mqtt == old_mqtt and new_auth == old_auth and hub is not None:
                     return self.async_abort(reason="settings_saved")
                 return self.async_create_entry(
                     title="",

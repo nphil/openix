@@ -13,7 +13,7 @@
         "description": "Openix will generate a private key locally inside Home Assistant and request a free Amazon Root CA 1 certificate for your unique subdomain. Your private key never leaves Home Assistant.\n\nLast detail: {error_detail}",
         "data": {
           "relay_url": "Openix Certificate Relay URL",
-          "mqtt_port": "Local mTLS MQTT Port (default 8884 avoids Mosquitto)",
+          "mqtt_port": "Local mTLS MQTT Port (auto-checked free port, default 8894)",
           "auth_port": "Temporary Local Pairing Port (default 443)"
         }
       },
@@ -66,7 +66,10 @@
       "cert_not_amazon_root": "Certificate does not chain to Amazon Root CA 1 (Let's Encrypt and self-signed certs are rejected by stock C545 firmware).",
       "cert_expired": "Certificate is already expired.",
       "cert_error": "Certificate setup failed. Check Home Assistant logs for details.",
-      "dns_mismatch": "Local DNS does not point to Home Assistant yet. Add the DNS record in your router, or check the split-DNS box."
+      "mqtt_port_busy": "The chosen MQTT port is already in use on Home Assistant. See the suggested free port above.",
+      "auth_port_busy": "The chosen pairing port is already in use on Home Assistant. Pick another port.",
+      "ports_identical": "The MQTT port and pairing port must be different numbers.",
+      "dns_mismatch": "Local DNS does not resolve to Home Assistant yet. Check the detail above, or enable the split-DNS box if your IoT VLAN uses a separate resolver."
     },
     "abort": {
       "already_configured": "Openix hub is already configured. Open Configure on the integration to pair purifiers or adjust settings."
@@ -133,7 +136,9 @@
       }
     },
     "error": {
-      "auth_port_busy": "Could not open the temporary pairing port (another app may be using port 443). Check Hub Ports & Certificate Status.",
+      "mqtt_port_busy": "The chosen MQTT port is already in use on Home Assistant. See the suggested free port above.",
+      "ports_identical": "The MQTT port and pairing port must be different numbers.",
+      "auth_port_busy": "Could not open the temporary pairing port (another app may be using it). Check Hub Ports & Certificate Status.",
       "relay_unreachable": "Could not reach the certificate relay.",
       "relay_error": "Certificate relay returned an error.",
       "relay_rate_limited": "Relay daily rate limit reached.",

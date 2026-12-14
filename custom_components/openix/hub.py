@@ -7,7 +7,9 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import secrets
 import socket
+import struct
 import time
 from typing import Any
 
@@ -49,7 +51,110 @@ class DnsCheckResult:
     resolved_ips: list[str]
     expected_ip: str
     matches_ha: bool
+    resolver_used: str = "system"
     error: str | None = None
+
+
+def check_port_available(port: int, host: str = "0.0.0.0") -> tuple[bool, str | None]:
+    """Test whether a local TCP port can be bound and listened on right now."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, int(port)))
+        sock.listen(1)
+        return True, None
+    except OSError as err:
+        return False, str(err)
+    finally:
+        sock.close()
+
+
+def pick_free_port(preferred: int, host: str = "0.0.0.0", span: int = 20) -> int:
+    """Return preferred port if free, otherwise the first free port in [preferred..preferred+span]."""
+    for candidate in range(preferred, min(65535, preferred + span) + 1):
+        ok, _ = check_port_available(candidate, host=host)
+        if ok:
+            return candidate
+    return preferred
+
+
+def detect_default_gateway_ipv4() -> str | None:
+    """Read Linux default IPv4 gateway from /proc/net/route (e.g. 192.168.1.1)."""
+    try:
+        with open("/proc/net/route", encoding="utf-8") as fh:
+            for line in fh.readlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 3 and parts[1] == "00000000":
+                    gw_hex = parts[2]
+                    if len(gw_hex) == 8:
+                        raw = bytes.fromhex(gw_hex)
+                        # /proc/net/route stores IPv4 in host byte order (little-endian on x86/arm)
+                        return socket.inet_ntoa(raw[::-1])
+    except OSError:
+        pass
+    return None
+
+
+def _encode_dns_a_query(hostname: str, txid: int) -> bytes:
+    """Encode a minimal RFC 1035 UDP DNS query for an IPv4 A record."""
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = bytearray()
+    for label in hostname.strip(".").split("."):
+        raw = label.encode("ascii")
+        qname.append(len(raw))
+        qname.extend(raw)
+    qname.append(0)
+    return header + bytes(qname) + struct.pack("!HH", 1, 1)  # QTYPE=A, QCLASS=IN
+
+
+def _skip_dns_name(buf: bytes, offset: int) -> int:
+    while offset < len(buf):
+        length = buf[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + length
+    raise ValueError("Truncated DNS name")
+
+
+def _parse_dns_a_response(buf: bytes, expected_txid: int) -> tuple[int, list[str]]:
+    """Parse RFC 1035 DNS response -> (rcode, [ipv4_strings])."""
+    if len(buf) < 12:
+        raise ValueError("DNS response too short")
+    txid, flags, qdcount, ancount, _, _ = struct.unpack_from("!HHHHHH", buf, 0)
+    if txid != expected_txid:
+        raise ValueError("DNS transaction ID mismatch")
+    rcode = flags & 0x0F
+    off = 12
+    for _ in range(qdcount):
+        off = _skip_dns_name(buf, off) + 4
+    ips: list[str] = []
+    for _ in range(ancount):
+        off = _skip_dns_name(buf, off)
+        if off + 10 > len(buf):
+            break
+        rtype, rclass, _, rdlen = struct.unpack_from("!HHIH", buf, off)
+        off += 10
+        if off + rdlen > len(buf):
+            break
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            ips.append(socket.inet_ntoa(buf[off : off + 4]))
+        off += rdlen
+    return rcode, sorted(set(ips))
+
+
+def _query_udp_dns_a(hostname: str, nameserver: str, timeout_s: float = 2.5) -> tuple[int, list[str]]:
+    txid = secrets.randbits(16)
+    query = _encode_dns_a_query(hostname, txid)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout_s)
+        sock.sendto(query, (nameserver, 53))
+        data, _ = sock.recvfrom(1500)
+        return _parse_dns_a_response(data, txid)
+    finally:
+        sock.close()
 
 
 def detect_local_ipv4() -> str:
@@ -72,8 +177,36 @@ def detect_local_ipv4() -> str:
 
 
 async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsCheckResult:
-    """Resolve hostname asynchronously and check whether it points to Home Assistant."""
+    """Resolve hostname live against the LAN router first (bypassing hassio_dns cache)."""
     expected = expected_ip or detect_local_ipv4()
+    gateway = detect_default_gateway_ipv4()
+
+    # 1. Direct query to LAN gateway/router DNS avoids hassio_dns's 30-min NXDOMAIN cache
+    if gateway:
+        try:
+            rcode, ips = await asyncio.to_thread(_query_udp_dns_a, hostname, gateway)
+            if ips:
+                return DnsCheckResult(
+                    hostname=hostname,
+                    resolved_ips=ips,
+                    expected_ip=expected,
+                    matches_ha=expected in ips,
+                    resolver_used=f"router ({gateway})",
+                    error=None,
+                )
+            if rcode == 3:
+                return DnsCheckResult(
+                    hostname=hostname,
+                    resolved_ips=[],
+                    expected_ip=expected,
+                    matches_ha=False,
+                    resolver_used=f"router ({gateway})",
+                    error=f"Router {gateway} returned NXDOMAIN (record not added yet)",
+                )
+        except OSError:
+            pass
+
+    # 2. Fallback to system resolver
     loop = asyncio.get_running_loop()
     try:
         infos = await asyncio.wait_for(
@@ -87,6 +220,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
             resolved_ips=[],
             expected_ip=expected,
             matches_ha=False,
+            resolver_used="system",
             error="DNS lookup timed out",
         )
     except OSError as err:
@@ -95,6 +229,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
             resolved_ips=[],
             expected_ip=expected,
             matches_ha=False,
+            resolver_used="system",
             error=str(err),
         )
 
@@ -103,6 +238,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
         resolved_ips=ips,
         expected_ip=expected,
         matches_ha=expected in ips,
+        resolver_used="system",
         error=None if ips else "No IPv4 A record returned",
     )
 
