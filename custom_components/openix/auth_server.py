@@ -1,0 +1,267 @@
+"""On-demand local HTTPS /auth server for zero-cloud Winix C545 provisioning.
+
+Runs ONLY while the user has opened a pairing window in Home Assistant. Serves
+the exact two-step HTTPS exchange that WFM60-SFP201 executes after SoftAP DP0400:
+  1. GET /auth/register/token/{MAC_UPPER}         -> S100 + 10-char one-time token
+  2. GET /auth/register/auth/{MAC_UPPER}/{TOKEN}  -> S100 + freshly minted deviceCert + PKCS#1 privateKey
+
+Never contacts Winix cloud servers. Every key is minted locally against Home
+Assistant's own 25-year Openix Local Device CA.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import json
+import logging
+import re
+import secrets
+import ssl
+import string
+import time
+from typing import Any
+
+from .certs import OpenixCertStore
+from .const import DEFAULT_HANDSHAKE_TIMEOUT_S
+
+_LOGGER = logging.getLogger(__name__)
+
+_TOKEN_PATH_RE = re.compile(r"^/auth/register/token/([0-9A-Fa-f]{12})/?$")
+_AUTH_PATH_RE = re.compile(r"^/auth/register/auth/([0-9A-Fa-f]{12})/([A-Za-z0-9_-]{4,64})/?$")
+_TOKEN_ALPHABET = string.ascii_uppercase + string.digits
+
+
+def _format_mac(mac_upper: str) -> str:
+    return ":".join(mac_upper[i : i + 2] for i in range(0, 12, 2))
+
+
+def _http_json_response(status: int, reason: str, body: dict[str, Any]) -> bytes:
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    headers = (
+        f"HTTP/1.1 {status} {reason}\r\n"
+        f"Content-Type: application/json; charset=utf-8\r\n"
+        f"Content-Length: {len(raw)}\r\n"
+        f"Cache-Control: no-cache\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii")
+    return headers + raw
+
+
+class OpenixAuthServer:
+    """Temporary TLS 1.2 local /auth server started during purifier pairing."""
+
+    def __init__(
+        self,
+        cert_store: OpenixCertStore,
+        *,
+        bind_host: str = "0.0.0.0",
+        port: int = 443,
+        on_event: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+    ) -> None:
+        self._certs = cert_store
+        self.bind_host = bind_host
+        self.port = port
+        self._on_event = on_event
+        self._server: asyncio.AbstractServer | None = None
+        self._tokens: dict[str, tuple[str, float]] = {}  # mac_upper -> (token, expires_at)
+        self._active_writers: set[asyncio.StreamWriter] = set()
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
+
+    def _emit(self, level: str, message: str, meta: dict[str, Any] | None = None) -> None:
+        if level == "error":
+            _LOGGER.error("Openix /auth: %s", message)
+        elif level == "warning":
+            _LOGGER.warning("Openix /auth: %s", message)
+        else:
+            _LOGGER.info("Openix /auth: %s", message)
+        if self._on_event:
+            self._on_event(level, message, meta)
+
+    async def async_start(self) -> None:
+        """Bind and start the TLS 1.2 /auth listener."""
+        if self._server is not None:
+            return
+        ssl_ctx = await self._certs.async_build_ssl_context(require_client_cert=False)
+        try:
+            self._server = await asyncio.start_server(
+                self._handle_client,
+                host=self.bind_host,
+                port=self.port,
+                ssl=ssl_ctx,
+                ssl_handshake_timeout=DEFAULT_HANDSHAKE_TIMEOUT_S,
+                reuse_address=True,
+            )
+        except OSError as err:
+            self._emit(
+                "error",
+                f"Cannot bind local pairing endpoint on port {self.port}: {err}. "
+                "If another app uses port 443, check Hub & Port Settings.",
+                {"port": self.port, "error": str(err)},
+            )
+            raise
+        self._tokens.clear()
+        self._emit(
+            "info",
+            f"Local pairing server listening on TLS port {self.port} — waiting for purifier.",
+            {"port": self.port},
+        )
+
+    async def async_stop(self) -> None:
+        """Stop the temporary /auth listener and clear pending tokens."""
+        self._tokens.clear()
+        if self._server is None:
+            return
+        server = self._server
+        self._server = None
+        server.close()
+        if hasattr(server, "close_clients"):
+            server.close_clients()
+        for w in list(self._active_writers):
+            await self._close_writer(w)
+        self._active_writers.clear()
+        try:
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+        self._emit("info", "Local pairing server closed.", None)
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self._active_writers.add(writer)
+        peer = writer.get_extra_info("peername")
+        peer_ip = peer[0] if isinstance(peer, tuple) and peer else "unknown"
+        try:
+            try:
+                raw_req = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+            except asyncio.TimeoutError:
+                self._emit("warning", f"Pairing connection from {peer_ip} timed out waiting for HTTP request.")
+                return
+            except asyncio.LimitOverrunError:
+                self._emit("warning", f"Pairing request from {peer_ip} exceeded header size limit.")
+                return
+            except (asyncio.IncompleteReadError, ssl.SSLError, OSError) as err:
+                self._emit("warning", f"Pairing connection from {peer_ip} ended early: {err}")
+                return
+
+            request_line = raw_req.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            parts = request_line.split()
+            if len(parts) < 2:
+                writer.write(_http_json_response(400, "Bad Request", {"error": "malformed request"}))
+                await writer.drain()
+                return
+            method, path = parts[0].upper(), parts[1].split("?", 1)[0]
+            if method != "GET":
+                writer.write(
+                    _http_json_response(405, "Method Not Allowed", {"error": "GET only"})
+                )
+                await writer.drain()
+                return
+
+            response = self._route_request(path, peer_ip)
+            writer.write(response)
+            await writer.drain()
+        except Exception as err:  # noqa: BLE001
+            self._emit("error", f"Error handling pairing request from {peer_ip}: {err}")
+            try:
+                writer.write(
+                    _http_json_response(
+                        500,
+                        "Internal Server Error",
+                        {"headers": {"resultCode": "F500", "resultMessage": "internal error"}, "body": {}, "statusCode": 500},
+                    )
+                )
+                await writer.drain()
+            except OSError:
+                pass
+        finally:
+            self._active_writers.discard(writer)
+            await self._close_writer(writer)
+
+    def _route_request(self, path: str, peer_ip: str) -> bytes:
+        now = time.monotonic()
+
+        # Request #1: GET /auth/register/token/{MAC_UPPER}
+        m_tok = _TOKEN_PATH_RE.match(path)
+        if m_tok:
+            mac_upper = m_tok.group(1).upper()
+            token = "".join(secrets.choice(_TOKEN_ALPHABET) for _ in range(10))
+            self._tokens[mac_upper] = (token, now + 300.0)
+            self._emit(
+                "info",
+                f"Purifier {_format_mac(mac_upper)} ({peer_ip}) requested setup token — issued.",
+                {"stage": "token", "mac": mac_upper, "ip": peer_ip},
+            )
+            return _http_json_response(
+                200,
+                "OK",
+                {
+                    "headers": {"resultCode": "S100", "resultMessage": "token is generated"},
+                    "body": {"token": token},
+                    "statusCode": 200,
+                },
+            )
+
+        # Request #2: GET /auth/register/auth/{MAC_UPPER}/{TOKEN}
+        m_auth = _AUTH_PATH_RE.match(path)
+        if m_auth:
+            mac_upper = m_auth.group(1).upper()
+            supplied = m_auth.group(2)
+            expected = self._tokens.get(mac_upper)
+            if not expected or expected[1] < now or not secrets.compare_digest(expected[0], supplied):
+                self._emit(
+                    "warning",
+                    f"Purifier {_format_mac(mac_upper)} ({peer_ip}) sent invalid or expired setup token.",
+                    {"stage": "auth_rejected", "mac": mac_upper, "ip": peer_ip},
+                )
+                return _http_json_response(
+                    200,
+                    "OK",
+                    {
+                        "headers": {
+                            "resultCode": "F100",
+                            "resultMessage": "valid pairing info not found",
+                        },
+                        "body": {},
+                        "statusCode": 200,
+                    },
+                )
+
+            # One-time token consumed; mint 25-year local mTLS device cert + PKCS#1 private key
+            del self._tokens[mac_upper]
+            device_cert_pem, private_key_pem = self._certs.mint_device_credentials(mac_upper)
+            payload = {
+                "headers": {"resultCode": "S100", "resultMessage": "device Info generated"},
+                "body": {
+                    "privateKey": private_key_pem,
+                    "deviceCert": device_cert_pem,
+                },
+                "statusCode": 200,
+            }
+            resp_bytes = _http_json_response(200, "OK", payload)
+            self._emit(
+                "info",
+                f"Purifier {_format_mac(mac_upper)} ({peer_ip}) received local 25-year mTLS certificate ({len(resp_bytes)} B) — waiting for MQTT connection...",
+                {"stage": "cert_issued", "mac": mac_upper, "ip": peer_ip},
+            )
+            return resp_bytes
+
+        self._emit(
+            "warning",
+            f"Unexpected pairing path '{path}' from {peer_ip}.",
+            {"stage": "unknown_path", "path": path, "ip": peer_ip},
+        )
+        return _http_json_response(404, "Not Found", {"error": "not found"})
+
+    @staticmethod
+    async def _close_writer(writer: asyncio.StreamWriter) -> None:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass

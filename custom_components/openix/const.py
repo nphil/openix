@@ -1,0 +1,94 @@
+"""Constants for the Openix local Winix C545 integration."""
+
+from __future__ import annotations
+
+DOMAIN = "openix"
+CARD_ASSET_BASE = "/openix_static"
+CARD_URL = f"{CARD_ASSET_BASE}/openix-card.js"
+PAIR_PAGE_PATH = "/openix/pair"
+PAIR_STATUS_PATH = "/openix/pair/status"
+PAIR_SCRIPT_PATH = "/openix/pair.py"
+
+# Config keys
+CONF_CERT_MODE = "cert_mode"
+CONF_BROKER_HOST = "broker_host"
+CONF_MQTT_PORT = "mqtt_port"
+CONF_AUTH_PORT = "auth_port"
+CONF_RELAY_URL = "relay_url"
+CONF_ACME_DIRECTORY = "acme_directory"
+CONF_ACME_EAB_KID = "acme_eab_kid"
+CONF_ACME_EAB_HMAC = "acme_eab_hmac"
+CONF_MANUAL_CERT_PEM = "manual_cert_pem"
+CONF_MANUAL_KEY_PEM = "manual_key_pem"
+
+# Certificate provisioning modes
+CERT_MODE_RELAY = "relay"
+CERT_MODE_AWS_ACME = "aws_acme"
+CERT_MODE_MANUAL = "manual"
+
+# Defaults
+DEFAULT_RELAY_URL = "https://cert.ox.15ch.uk"
+DEFAULT_MQTT_HOST = "0.0.0.0"
+DEFAULT_MQTT_PORT = 8884
+DEFAULT_AUTH_PORT = 443
+DEFAULT_PAIRING_TIMEOUT_S = 600
+DEFAULT_HANDSHAKE_TIMEOUT_S = 35.0
+DEFAULT_CLIENT_IDLE_TIMEOUT_S = 180.0
+DEFAULT_COMMAND_TIMEOUT_S = 4.5
+DEFAULT_CERT_RENEW_BEFORE_DAYS = 15
+CERT_CHECK_INTERVAL_S = 12 * 3600
+
+# Winix C545 protocol constants
+C545_DEFAULT_RATED_HOURS = 6480
+C545_TLS_CIPHERS = "AES128-SHA256:AES256-SHA256"
+
+ATTR_POWER = "A02"
+ATTR_MODE = "A03"
+ATTR_FAN = "A04"
+ATTR_INDICATOR = "A05"
+ATTR_PLASMA = "A07"
+ATTR_FILTER_HOURS = "A21"
+ATTR_RATED_HOURS = "P01"
+ATTR_AQI_LEVEL = "S07"
+ATTR_AQI_RAW = "S08"
+ATTR_AMBIENT_LIGHT = "S14"
+ATTR_WIFI_VER = "V01"
+ATTR_MCU_VER = "V02"
+
+MODE_AUTO = "auto"
+MODE_MANUAL = "manual"
+PRESET_AUTO = "auto"
+PRESET_SLEEP = "sleep"
+PRESET_MANUAL = "manual"
+PRESET_MODES = [PRESET_AUTO, PRESET_SLEEP, PRESET_MANUAL]
+
+FAN_LOW = "low"
+FAN_MEDIUM = "medium"
+FAN_HIGH = "high"
+FAN_TURBO = "turbo"
+FAN_SLEEP = "sleep"
+FAN_OFF = "off"
+
+FAN_SPEED_TO_CODE: dict[str, str] = {
+    FAN_LOW: "01",
+    FAN_MEDIUM: "02",
+    FAN_HIGH: "03",
+    FAN_TURBO: "05",
+    FAN_SLEEP: "06",
+}
+CODE_TO_FAN_SPEED: dict[str, str] = {v: k for k, v in FAN_SPEED_TO_CODE.items()}
+CODE_TO_FAN_SPEED["00"] = FAN_OFF
+
+# Ordered speeds for Home Assistant percentage mapping (1..4 -> 25/50/75/100%)
+ORDERED_NAMED_FAN_SPEEDS = [FAN_LOW, FAN_MEDIUM, FAN_HIGH, FAN_TURBO]
+
+AQI_CODE_TO_LEVEL: dict[str, str] = {
+    "01": "good",
+    "02": "fair",
+    "03": "poor",
+}
+
+# Dispatcher signals
+SIGNAL_DEVICE_NEW = f"{DOMAIN}_device_new"
+SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
+SIGNAL_PAIRING_UPDATE = f"{DOMAIN}_pairing_update"

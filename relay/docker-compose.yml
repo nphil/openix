@@ -1,0 +1,21 @@
+services:
+  openix-cert-relay:
+    build: .
+    container_name: openix-cert-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:8080"
+    environment:
+      OPENIX_BASE_DOMAIN: ox.15ch.uk
+      OPENIX_ACME_DIRECTORY: ${OPENIX_ACME_DIRECTORY}
+      OPENIX_ACME_EAB_KID: ${OPENIX_ACME_EAB_KID:-}
+      OPENIX_ACME_EAB_HMAC: ${OPENIX_ACME_EAB_HMAC:-}
+      OPENIX_RATE_PER_INSTALL_DAY: "5"
+      OPENIX_RATE_PER_IP_DAY: "25"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true

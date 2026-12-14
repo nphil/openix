@@ -1,0 +1,6 @@
+{
+  "name": "openix-lan",
+  "private": true,
+  "engines": { "node": ">=22.19.0" },
+  "dependencies": { "aedes": "2.1.0" }
+}

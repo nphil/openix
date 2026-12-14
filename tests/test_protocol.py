@@ -1,0 +1,137 @@
+"""Unit tests for Openix MQTT 3.1.1 codec and Winix C545 state machine."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "custom_components"))
+
+from openix.protocol import (  # noqa: E402
+    MQTT_CONNACK,
+    MQTT_CONNECT,
+    MQTT_PINGREQ,
+    MQTT_PINGRESP,
+    MQTT_PUBACK,
+    MQTT_PUBLISH,
+    MQTT_SUBACK,
+    MQTT_SUBSCRIBE,
+    PurifierState,
+    apply_winix_event,
+    build_a211_command,
+    build_mqtt_connack,
+    build_mqtt_pingresp,
+    build_mqtt_puback,
+    build_mqtt_publish,
+    build_mqtt_suback,
+    parse_mqtt_publish,
+    parse_mqtt_subscribe,
+    read_mqtt_packet,
+)
+
+
+def test_mqtt_publish_roundtrip() -> None:
+    payload = b'{"ok":true}'
+    pkt = build_mqtt_publish("Winix/Control/Air01/C545/dev1", payload, qos=1, packet_id=42)
+
+    async def _read():
+        reader = asyncio.StreamReader()
+        reader.feed_data(pkt)
+        reader.feed_eof()
+        return await read_mqtt_packet(reader)
+
+    parsed = asyncio.run(_read())
+    assert parsed is not None
+    pkt_type, flags, body = parsed
+    assert pkt_type == MQTT_PUBLISH
+    topic, qos, pid, data = parse_mqtt_publish(flags, body)
+    assert topic == "Winix/Control/Air01/C545/dev1"
+    assert qos == 1
+    assert pid == 42
+    assert data == payload
+
+
+def test_mqtt_control_packets() -> None:
+    assert build_mqtt_connack(0)[0] >> 4 == MQTT_CONNACK
+    assert build_mqtt_suback(7, [1])[0] >> 4 == MQTT_SUBACK
+    assert build_mqtt_puback(7)[0] >> 4 == MQTT_PUBACK
+    assert build_mqtt_pingresp()[0] >> 4 == MQTT_PINGRESP
+
+    # Minimal SUBSCRIBE body: packet_id=9, topic="a/b", qos=1
+    sub_body = b"\x00\x09\x00\x03a/b\x01"
+    pid, topics = parse_mqtt_subscribe(sub_body)
+    assert pid == 9
+    assert topics == [("a/b", 1)]
+
+
+def test_winix_state_reconciliation_and_sleep_quirks() -> None:
+    st = PurifierState()
+    assert not st.has_status
+
+    # A240 version + rated hours
+    apply_winix_event(st, "A240", {"P01": "6480", "V01": "7596", "V02": "1.3.0"})
+    assert st.rated_hours == 6480
+    assert st.wifi_version == "7596"
+    assert st.mcu_version == "1.3.0"
+    assert not st.has_status  # Still waiting for A210
+
+    # A210 running Auto / Low / PlasmaWave on / Good AQI
+    matched = apply_winix_event(
+        st,
+        "A210",
+        {
+            "A02": "1",
+            "A03": "01",
+            "A04": "01",
+            "A07": "1",
+            "A21": "648",
+            "S07": "01",
+            "S08": "22",
+            "S14": "180",
+        },
+    )
+    assert st.has_status
+    assert matched["A02"] == "1"
+    assert st.power is True
+    assert st.mode == "auto"
+    assert st.fan_speed == "low"
+    assert st.plasmawave is True
+    assert st.air_quality == "good"
+    assert st.air_quality_raw == 22
+    assert st.ambient_light == 180
+    assert st.filter_hours == 648
+    assert st.filter_life_percent == 90
+    assert st.filter_needs_replacement is False
+
+    # A220 must NOT overwrite A210's S07 enum ("1.0" format differs from A210)
+    apply_winix_event(st, "A220", {"S07": "2.0", "S08": "45", "S14": "120"})
+    assert st.air_quality == "good"
+    assert st.air_quality_raw == 45
+    assert st.ambient_light == 120
+
+    # Sleep mode turns PlasmaWave off & forces manual + fan 06
+    apply_winix_event(st, "A210", {"A02": "1", "A03": "02", "A04": "06", "A07": "0", "S07": "02"})
+    assert st.is_sleep is True
+    assert st.mode == "manual"
+    assert st.plasmawave is False
+    assert st.air_quality == "fair"
+
+    # Power off clears fan_speed to "off" even if A04 is "00"
+    apply_winix_event(st, "A210", {"A02": "0", "A03": "02", "A04": "00", "A07": "0"})
+    assert st.power is False
+    assert st.fan_speed == "off"
+
+
+def test_build_a211_command() -> None:
+    raw = build_a211_command("dev123", "Air01", "A04", "05")
+    obj = json.loads(raw.decode("utf-8"))
+    assert obj["header"]["deviceId"] == "dev123"
+    assert len(obj["header"]["sndDate"]) == 17
+    assert obj["values"]["apiNo"] == "A211"
+    assert obj["values"]["apiGroup"] == "001"
+    assert obj["values"]["deviceGroup"] == "Air01"
+    assert obj["values"]["modelId"] == "C545"
+    assert obj["values"]["attributes"] == {"A04": "05"}

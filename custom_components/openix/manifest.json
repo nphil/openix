@@ -1,0 +1,13 @@
+{
+  "domain": "openix",
+  "name": "Openix",
+  "codeowners": ["@nphil"],
+  "config_flow": true,
+  "dependencies": ["http", "lovelace"],
+  "documentation": "https://github.com/nphil/openix",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/nphil/openix/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
