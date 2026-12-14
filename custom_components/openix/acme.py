@@ -30,6 +30,9 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 AMAZON_ROOT_CA_1_SHA256 = (
     "8ecde6884f3d87b1125ba31ac3fcb13d7016de7f57cc904fe1cb97c6ae98196e"
 )
+AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256 = (
+    "87dcd4dc74640a322cd205552506d1be64f12596258096544986b4850bc72706"
+)
 
 
 class CertProvisionError(Exception):
@@ -166,17 +169,23 @@ def validate_c545_chain(
         )
 
     has_amazon_root = any(
-        c.fingerprint(hashes.SHA256()).hex() == AMAZON_ROOT_CA_1_SHA256 for c in certs
+        c.fingerprint(hashes.SHA256()).hex()
+        in (AMAZON_ROOT_CA_1_SHA256, AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256)
+        for c in certs
     )
-    if not has_amazon_root and certs[-1].issuer != certs[-1].subject:
-        issuer_cns = [
-            attr.value for attr in certs[-1].issuer.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
-        ]
-        issuer_orgs = [
-            attr.value for attr in certs[-1].issuer.get_attributes_for_oid(x509.oid.NameOID.ORGANIZATION_NAME)
-        ]
-        if issuer_cns == ["Amazon Root CA 1"] and issuer_orgs == ["Amazon"]:
-            has_amazon_root = True
+    if not has_amazon_root:
+        for c in certs:
+            if c.issuer == c.subject:
+                continue
+            issuer_cns = [
+                attr.value for attr in c.issuer.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+            ]
+            issuer_orgs = [
+                attr.value for attr in c.issuer.get_attributes_for_oid(x509.oid.NameOID.ORGANIZATION_NAME)
+            ]
+            if issuer_cns == ["Amazon Root CA 1"] and issuer_orgs == ["Amazon"]:
+                has_amazon_root = True
+                break
 
     if not has_amazon_root:
         top_issuer = certs[-1].issuer.rfc4514_string()

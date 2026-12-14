@@ -3,9 +3,9 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 workers_dev = false
 
-# Automatically binds https://cert.ox.15ch.uk and manages its Cloudflare DNS + TLS cert
+# Automatically binds https://openix.15ch.uk (1st-level subdomain covered by Cloudflare Free Universal SSL)
 routes = [
-  { pattern = "cert.ox.15ch.uk", custom_domain = true }
+  { pattern = "openix.15ch.uk", custom_domain = true }
 ]
 
 [vars]

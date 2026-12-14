@@ -25,6 +25,9 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 AMAZON_ROOT_CA_1_SHA256 = (
     "8ecde6884f3d87b1125ba31ac3fcb13d7016de7f57cc904fe1cb97c6ae98196e"
 )
+AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256 = (
+    "87dcd4dc74640a322cd205552506d1be64f12596258096544986b4850bc72706"
+)
 
 
 class AcmeError(Exception):
@@ -179,23 +182,26 @@ def validate_c545_chain(fullchain_pem: str, expected_hostname: str) -> tuple[dat
             f"Certificate SANs {dns_names} do not include expected hostname {expected_hostname}"
         )
 
-    # Check if Amazon Root CA 1 is present in chain (exact SHA-256) or is the exact issuer
-    # of a non-self-signed top intermediate certificate
-    has_amazon_root = False
-    for cert in certs:
-        fp = cert.fingerprint(hashes.SHA256()).hex()
-        if fp == AMAZON_ROOT_CA_1_SHA256:
-            has_amazon_root = True
-            break
-    if not has_amazon_root and certs[-1].issuer != certs[-1].subject:
-        issuer_cns = [
-            attr.value for attr in certs[-1].issuer.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
-        ]
-        issuer_orgs = [
-            attr.value for attr in certs[-1].issuer.get_attributes_for_oid(x509.oid.NameOID.ORGANIZATION_NAME)
-        ]
-        if issuer_cns == ["Amazon Root CA 1"] and issuer_orgs == ["Amazon"]:
-            has_amazon_root = True
+    # Check if Amazon Root CA 1 (self-signed or Starfield cross-signed) is in chain,
+    # or any non-self-signed cert in chain is directly issued by Amazon Root CA 1 (O=Amazon)
+    has_amazon_root = any(
+        c.fingerprint(hashes.SHA256()).hex()
+        in (AMAZON_ROOT_CA_1_SHA256, AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256)
+        for c in certs
+    )
+    if not has_amazon_root:
+        for c in certs:
+            if c.issuer == c.subject:
+                continue
+            issuer_cns = [
+                attr.value for attr in c.issuer.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+            ]
+            issuer_orgs = [
+                attr.value for attr in c.issuer.get_attributes_for_oid(x509.oid.NameOID.ORGANIZATION_NAME)
+            ]
+            if issuer_cns == ["Amazon Root CA 1"] and issuer_orgs == ["Amazon"]:
+                has_amazon_root = True
+                break
     if not has_amazon_root:
         raise AcmeError(
             "Certificate does not chain to Amazon Root CA 1 (required by stock Winix C545 firmware)"

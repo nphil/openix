@@ -27,7 +27,7 @@ CERT_MODE_AWS_ACME = "aws_acme"
 CERT_MODE_MANUAL = "manual"
 
 # Defaults
-DEFAULT_RELAY_URL = "https://cert.ox.15ch.uk"
+DEFAULT_RELAY_URL = "https://openix.15ch.uk"
 DEFAULT_MQTT_HOST = "0.0.0.0"
 DEFAULT_MQTT_PORT = 8884
 DEFAULT_AUTH_PORT = 443

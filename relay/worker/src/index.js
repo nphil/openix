@@ -23,6 +23,8 @@ const MAX_CLOCK_SKEW_S = 300;
 const MAX_CSR_BYTES = 16384;
 const AMAZON_ROOT_CA_1_SHA256 =
   "8ecde6884f3d87b1125ba31ac3fcb13d7016de7f57cc904fe1cb97c6ae98196e";
+const AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256 =
+  "87dcd4dc74640a322cd205552506d1be64f12596258096544986b4850bc72706";
 
 // In-isolate sliding window fallback (pair with Cloudflare Rate Limiting Rules in dashboard)
 const ipBuckets = new Map();
@@ -380,28 +382,33 @@ async function verifyAmazonRootChain(fullchainPem) {
   const ders = splitPemCerts(fullchainPem);
   if (ders.length === 0) throw new Error("ACME returned empty certificate chain");
   for (const der of ders) {
-    if ((await sha256Hex(der)) === AMAZON_ROOT_CA_1_SHA256) return true;
-  }
-  // Also allow chains whose top intermediate is issued by Amazon Root CA 1 (O=Amazon)
-  const top = readAsn1(ders[ders.length - 1], 0);
-  const tbs = readChildren(top.value)[0];
-  const tbsChildren = readChildren(tbs.value);
-  const hasExplicitVersion = tbsChildren[0]?.tag === 0xa0;
-  const issuerNode = tbsChildren[hasExplicitVersion ? 3 : 2];
-  const subjectNode = tbsChildren[hasExplicitVersion ? 5 : 4];
-  if (issuerNode && subjectNode && b64uEncode(issuerNode.raw) !== b64uEncode(subjectNode.raw)) {
-    let cn = "";
-    let org = "";
-    for (const rdn of readChildren(issuerNode.value)) {
-      for (const atv of readChildren(rdn.value)) {
-        const [oidNode, valNode] = readChildren(atv.value);
-        if (!oidNode || oidNode.tag !== 0x06 || !valNode) continue;
-        const oid = decodeOid(oidNode.value);
-        if (oid === "2.5.4.3") cn = decodeStr(valNode.value);
-        if (oid === "2.5.4.10") org = decodeStr(valNode.value);
-      }
+    const fp = await sha256Hex(der);
+    if (fp === AMAZON_ROOT_CA_1_SHA256 || fp === AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256) {
+      return true;
     }
-    if (cn === "Amazon Root CA 1" && org === "Amazon") return true;
+  }
+  // Check if any non-self-signed cert in the chain is issued directly by Amazon Root CA 1 (O=Amazon)
+  for (const der of ders) {
+    const cert = readAsn1(der, 0);
+    const tbs = readChildren(cert.value)[0];
+    const tbsChildren = readChildren(tbs.value);
+    const hasExplicitVersion = tbsChildren[0]?.tag === 0xa0;
+    const issuerNode = tbsChildren[hasExplicitVersion ? 3 : 2];
+    const subjectNode = tbsChildren[hasExplicitVersion ? 5 : 4];
+    if (issuerNode && subjectNode && b64uEncode(issuerNode.raw) !== b64uEncode(subjectNode.raw)) {
+      let cn = "";
+      let org = "";
+      for (const rdn of readChildren(issuerNode.value)) {
+        for (const atv of readChildren(rdn.value)) {
+          const [oidNode, valNode] = readChildren(atv.value);
+          if (!oidNode || oidNode.tag !== 0x06 || !valNode) continue;
+          const oid = decodeOid(oidNode.value);
+          if (oid === "2.5.4.3") cn = decodeStr(valNode.value);
+          if (oid === "2.5.4.10") org = decodeStr(valNode.value);
+        }
+      }
+      if (cn === "Amazon Root CA 1" && org === "Amazon") return true;
+    }
   }
   throw new Error("Issued certificate does not chain to Amazon Root CA 1");
 }
