@@ -47,6 +47,7 @@ from .const import (
     DEFAULT_RELAY_URL,
     DOMAIN,
     PAIR_PAGE_PATH,
+    PAIR_PS1_PATH,
     PAIR_SCRIPT_PATH,
 )
 from .hub import (
@@ -455,8 +456,11 @@ class OpenixOptionsFlow(OptionsFlow):
         snap = hub.get_pairing_snapshot()
         ha_ip = detect_local_ipv4()
         ha_port = getattr(self.hass.http, "server_port", 8123) or 8123
-        pair_url = f"http://{ha_ip}:{ha_port}{PAIR_PAGE_PATH}"
-        script_cmd = f"curl -fsSL http://{ha_ip}:{ha_port}{PAIR_SCRIPT_PATH} -o openix_pair.py && python3 openix_pair.py"
+        port_part = "" if ha_port == 80 else f":{ha_port}"
+        ha_base = f"http://{ha_ip}{port_part}"
+        pair_url = f"{ha_base}{PAIR_PAGE_PATH}"
+        mac_cmd = f"curl -fsSL {ha_base}{PAIR_SCRIPT_PATH} -o openix_pair.py"
+        win_cmd = f"irm {ha_base}{PAIR_PS1_PATH} -OutFile openix_pair.ps1"
 
         events = snap.get("events", [])[-6:]
         log_lines = (
@@ -496,7 +500,8 @@ class OpenixOptionsFlow(OptionsFlow):
             errors=errors,
             description_placeholders={
                 "pair_url": pair_url,
-                "script_cmd": script_cmd,
+                "mac_cmd": mac_cmd,
+                "win_cmd": win_cmd,
                 "broker_host": snap.get("broker_host", ""),
                 "status_summary": status_summary,
                 "pairing_log": log_lines,

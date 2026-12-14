@@ -36,7 +36,7 @@ from openix.protocol import (  # noqa: E402
     parse_mqtt_publish,
     read_mqtt_packet,
 )
-from openix.provisioning import render_pair_script  # noqa: E402
+from openix.provisioning import render_pair_ps1, render_pair_script  # noqa: E402
 
 
 class _MemoryStore:
@@ -312,8 +312,17 @@ def test_generated_pair_script_compiles_cleanly() -> None:
     script = render_pair_script(
         broker_host="u-abcdef123456.ox.15ch.uk",
         auth_url="https://u-abcdef123456.ox.15ch.uk/auth",
-        mqtt_port=8884,
+        mqtt_port=8894,
     )
     compile(script, "openix_pair.py", "exec")
     assert "u-abcdef123456.ox.15ch.uk" in script
-    assert "8884" in script
+    assert "8894" in script
+
+    ps1 = render_pair_ps1(
+        broker_host="u-abcdef123456.ox.15ch.uk",
+        auth_url="https://u-abcdef123456.ox.15ch.uk/auth",
+        mqtt_port=8894,
+    )
+    assert "u-abcdef123456.ox.15ch.uk" in ps1
+    assert "8894" in ps1
+    assert "System.Security.Cryptography.Aes" in ps1

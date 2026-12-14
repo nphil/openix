@@ -8,6 +8,7 @@ CARD_URL = f"{CARD_ASSET_BASE}/openix-card.js"
 PAIR_PAGE_PATH = "/openix/pair"
 PAIR_STATUS_PATH = "/openix/pair/status"
 PAIR_SCRIPT_PATH = "/openix/pair.py"
+PAIR_PS1_PATH = "/openix/pair.ps1"
 
 # Config keys
 CONF_CERT_MODE = "cert_mode"
