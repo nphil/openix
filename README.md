@@ -143,7 +143,9 @@ Run the automated test suite locally:
 
 ```bash
 uv run --with pytest --with aiohttp --with cryptography pytest -v tests/
+node relay/worker/test_worker.mjs
 python3 tools/softap_provision.py --self-test
+node --check custom_components/openix/www/openix-card.js
 ```
 
 ## License
