@@ -3,12 +3,12 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 workers_dev = false
 
-[vars]
-OPENIX_BASE_DOMAIN = "ox.15ch.uk"
-OPENIX_RATE_PER_INSTALL_DAY = "5"
-OPENIX_RATE_PER_IP_DAY = "25"
-
 # Automatically binds https://cert.ox.15ch.uk and manages its Cloudflare DNS + TLS cert
 routes = [
   { pattern = "cert.ox.15ch.uk", custom_domain = true }
 ]
+
+[vars]
+OPENIX_BASE_DOMAIN = "ox.15ch.uk"
+OPENIX_RATE_PER_INSTALL_DAY = "5"
+OPENIX_RATE_PER_IP_DAY = "25"
