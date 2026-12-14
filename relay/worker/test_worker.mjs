@@ -59,7 +59,7 @@ print(json.dumps({
 
 // 1. /health endpoint
 {
-  const res = await worker.fetch(new Request("https://cert.ox.15ch.uk/health"), {
+  const res = await worker.fetch(new Request("https://openix.15ch.uk/health"), {
     OPENIX_BASE_DOMAIN: "ox.15ch.uk",
   });
   assert.equal(res.status, 200);
@@ -71,7 +71,7 @@ print(json.dumps({
 // 2. /v1/hostname matches Python deterministic derivation byte-for-byte
 {
   const res = await worker.fetch(
-    new Request("https://cert.ox.15ch.uk/v1/hostname", {
+    new Request("https://openix.15ch.uk/v1/hostname", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ public_key_b64: fixtures.raw_pub_b64 }),

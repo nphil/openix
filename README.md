@@ -21,7 +21,7 @@
 - **Low-Latency Local Push:** Measured ~111 ms command-to-confirmation round-trip over local mTLS with instant `A210` state reconciliation.
 - **Multi-Unit Hub:** Run 1, 3, or more C545 purifiers on one Home Assistant hub — each authenticated with its own 25-year local mTLS client certificate.
 - **Three Flexible Certificate & Domain Options:**
-  1. **Quick Setup (Zero AWS / Zero Domain):** Free automatic subdomain via the stateless Openix certificate relay (`cert.ox.15ch.uk`). Your private key is generated and kept **strictly inside your Home Assistant** — it never leaves your network.
+  1. **Quick Setup (Zero AWS / Zero Domain):** Free automatic subdomain via the stateless Openix certificate relay (`https://openix.15ch.uk`). Your private key is generated and kept **strictly inside your Home Assistant** — it never leaves your network.
   2. **Your Own Domain (Automatic AWS ACM Public ACME):** Bring your own domain and free AWS ACM Public ACME endpoint. Openix mints and auto-renews certificates every 30 days inside Home Assistant.
   3. **Your Own Domain (Bring Your Own Certificate):** Supply your own Amazon Root CA 1 RSA-2048 certificate chain and key; Openix validates C545 compatibility offline.
 - **Bundled Animated Lovelace Card:** Auto-registered hardware-accurate Winix C545 card with live Air Quality LED (Blue / Amber / Red), airflow ribbons scaled by fan speed, PlasmaWave shimmer, HEPA filter gauge, and optimistic zero-lag controls.
