@@ -16,7 +16,11 @@ from homeassistant.const import (
 )
 from homeassistant.core import CoreState, Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
@@ -150,6 +154,36 @@ def _register_services(hass: HomeAssistant) -> None:
             raise ValueError("Openix hub is not running")
         await hub.async_renew_certificate(force=bool(call.data.get("force", True)))
 
+    async def _svc_send_attribute(call: ServiceCall) -> None:
+        hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
+        if hub is None:
+            raise ValueError("Openix hub is not running")
+        entity_id = str(call.data["entity_id"])
+        attr = str(call.data["attribute"]).strip()
+        val = str(call.data["value"]).strip()
+
+        ent_reg = er.async_get(hass)
+        ent = ent_reg.async_get(entity_id)
+        if ent is None or not ent.device_id:
+            raise ValueError(f"Unknown Openix entity: {entity_id}")
+        dev_reg = dr.async_get(hass)
+        dev_entry = dev_reg.async_get(ent.device_id)
+        if dev_entry is None:
+            raise ValueError(f"No device found for {entity_id}")
+        device_id = next(
+            (ident for dom, ident in dev_entry.identifiers if dom == DOMAIN), None
+        )
+        if not device_id:
+            raise ValueError(f"{entity_id} is not an Openix device")
+        confirmed = await hub.mqtt_server.async_send_command(device_id, attr, val)
+        _LOGGER.info(
+            "Openix send_attribute %s -> %s=%s (confirmed=%s)",
+            device_id,
+            attr,
+            val,
+            confirmed,
+        )
+
     hass.services.async_register(
         DOMAIN,
         "start_pairing",
@@ -168,6 +202,18 @@ def _register_services(hass: HomeAssistant) -> None:
         "renew_certificate",
         _svc_renew_certificate,
         schema=vol.Schema({vol.Optional("force", default=True): bool}),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "send_attribute",
+        _svc_send_attribute,
+        schema=vol.Schema(
+            {
+                vol.Required("entity_id"): cv.entity_id,
+                vol.Required("attribute"): str,
+                vol.Required("value"): str,
+            }
+        ),
     )
 
 

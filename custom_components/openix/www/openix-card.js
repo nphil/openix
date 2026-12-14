@@ -188,6 +188,7 @@ class OpenixCard extends HTMLElement {
     const entities = this._hass.entities || {};
     const fanEntry = entities[fanEntityId];
     const deviceId = fanEntry?.device_id;
+    out.swVersion = deviceId ? this._hass?.devices?.[deviceId]?.sw_version || null : null;
 
     if (deviceId) {
       for (const [eid, meta] of Object.entries(entities)) {
@@ -344,6 +345,7 @@ class OpenixCard extends HTMLElement {
       filterAlert,
       wifiFw: strVal(siblings.wifiFw),
       mcuFw: strVal(siblings.mcuFw),
+      swVersion: siblings.swVersion || null,
       latencyMs: attrs.last_command_latency_ms ?? null,
     };
   }
@@ -621,6 +623,7 @@ class OpenixCard extends HTMLElement {
       model.filterAlert,
       model.wifiFw,
       model.mcuFw,
+      model.swVersion,
       model.latencyMs,
       this._pending,
       this._dialogOpen,
@@ -1104,7 +1107,7 @@ class OpenixCard extends HTMLElement {
             <div class="kv-row"><span class="kv-k">Ambient Light Sensor</span><span class="kv-v">${model.ambientLight !== null ? model.ambientLight : "—"}</span></div>
             <div class="kv-row"><span class="kv-k">HEPA Filter Life</span><span class="kv-v">${filterPct !== null ? `${filterPct}%` : "—"}${model.filterHours !== null ? ` (${model.filterHours.toLocaleString()} h)` : ""}</span></div>
             <div class="kv-row"><span class="kv-k">Last Command Latency</span><span class="kv-v">${model.latencyMs !== null ? `${model.latencyMs} ms` : "—"}</span></div>
-            <div class="kv-row"><span class="kv-k">Firmware</span><span class="kv-v">${model.wifiFw || model.mcuFw ? `Wi-Fi ${escapeHtml(model.wifiFw || "—")} · MCU ${escapeHtml(model.mcuFw || "—")}` : "—"}</span></div>
+            <div class="kv-row"><span class="kv-k">Firmware</span><span class="kv-v">${model.wifiFw || model.mcuFw ? `Wi-Fi ${escapeHtml(model.wifiFw || "—")} · MCU ${escapeHtml(model.mcuFw || "—")}` : model.swVersion ? escapeHtml(model.swVersion) : "—"}</span></div>
           </div>
         </div>
       </div>` : ""}
