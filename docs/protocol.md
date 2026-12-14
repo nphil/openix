@@ -134,7 +134,7 @@ On-wire observations for the bedroom C545. Attribute interpretations also use [h
 | `A04` | Airflow / Fan Speed | `"01"` = Low, `"02"` = Medium, `"03"` = High, `"05"` = Turbo, `"06"` = Sleep | R/W |
 | `A05` | Indicator (observed alongside `S07`; precise meaning unverified) | `"01"`, `"02"` observed | R |
 | `A07` | PlasmaWave | `"0"` = Off, `"1"` = On | R/W |
-| `A21` | Filter Operating Hours | Integer string (hours) | R |
+| `A21` | Filter Operating Hours (verified read-only: sending `A21="0"` or `"00"` via `A211` is ignored by MCU; requires 5 s physical pinhole press) | Integer string (hours) | R |
 | `P01` | Filter Rated Lifetime | Integer string (hours, default ~6480 h / 9 mo) | R |
 | `S07` | Air Quality Level (LED) | `"01"` = Good, `"02"` = Fair, `"03"` = Poor | R |
 | `S08` | Raw Air Quality / Gas Sensor | Integer string | R |
