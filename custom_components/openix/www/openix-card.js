@@ -11,7 +11,7 @@
  *   - Auto-discovers sibling entities on the same Openix device + visual card editor
  */
 
-const CARD_VERSION = "0.1.0";
+const CARD_VERSION = "0.1.5";
 
 const AQI_META = {
   good: {
@@ -228,6 +228,7 @@ class OpenixCard extends HTMLElement {
         name: this._config.name || "Winix C545",
         connected: false,
         unavailable: Boolean(this._hass),
+        syncing: false,
         isOn: !this._hass,
         mode: "auto",
         fanSpeed: this._hass ? "off" : "low",
@@ -246,9 +247,12 @@ class OpenixCard extends HTMLElement {
     }
 
     const attrs = fanSt.attributes || {};
-    const unavailable = fanSt.state === "unavailable" || fanSt.state === "unknown";
     const connectedSt = siblings.connected ? states[siblings.connected] : null;
-    const connected = connectedSt ? connectedSt.state === "on" : !unavailable;
+    const connected = connectedSt
+      ? connectedSt.state === "on"
+      : fanSt.state !== "unavailable";
+    const unavailable = fanSt.state === "unavailable" || !connected;
+    const syncing = !unavailable && fanSt.state === "unknown";
 
     let isOn = fanSt.state === "on";
     let mode = attrs.operating_mode || (attrs.preset_mode === "auto" ? "auto" : "manual");
@@ -332,6 +336,7 @@ class OpenixCard extends HTMLElement {
       name: this._config.name || attrs.friendly_name || "Winix C545",
       connected,
       unavailable,
+      syncing,
       isOn,
       mode,
       fanSpeed,
@@ -456,6 +461,7 @@ class OpenixCard extends HTMLElement {
   _statusSubtitle(model) {
     if (model.missing) return "Entity not found";
     if (model.unavailable) return "Offline";
+    if (model.syncing) return "Connected · Syncing…";
     if (!model.isOn) return "Standby";
     const aqi = AQI_META[model.aqi]?.label || "Reading";
     if (model.fanSpeed === "sleep") return `Sleep · Quiet`;
@@ -608,6 +614,7 @@ class OpenixCard extends HTMLElement {
       this._config.name,
       this._config.show_filter,
       model.unavailable,
+      model.syncing,
       model.missing,
       model.connected,
       model.isOn,

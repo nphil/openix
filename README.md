@@ -18,7 +18,7 @@
 
 - **Zero Winix Cloud & Zero Winix Account:** Pair fresh or existing Winix C545 purifiers directly to Home Assistant in one guided pass. Works completely offline on your LAN (even with internet blocked).
 - **Zero External Dependencies:** Pure-Python in-process TLS 1.2 mTLS MQTT 3.1.1 broker and on-demand local `/auth` server (`requirements: []` in `manifest.json`).
-- **Low-Latency Local Push:** Measured ~111 ms command-to-confirmation round-trip over local mTLS with instant `A210` state reconciliation.
+- **Low-Latency Local Push & Outage Resilience:** Measured ~111 ms command-to-confirmation round-trip over local mTLS, instant state restoration across Home Assistant restarts (even on `A100`-only reconnects), offline-first broker startup, OS TCP keepalive dead-socket detection, and optional automatic power-outage resume.
 - **Multi-Unit Hub:** Run 1, 3, or more C545 purifiers on one Home Assistant hub — each authenticated with its own 25-year local mTLS client certificate.
 - **Three Flexible Certificate & Domain Options:**
   1. **Quick Setup (Zero AWS / Zero Domain):** Free automatic subdomain via the stateless Openix certificate relay (`https://openix.15ch.uk`). Your private key is generated and kept **strictly inside your Home Assistant** — it never leaves your network.
@@ -92,6 +92,7 @@ Repeat for as many C545 purifiers as you own using any **Mac, Windows, or Linux 
 | :--- | :--- | :--- |
 | `fan` | *(Purifier)* | Power, 4 speeds (`Low`, `Medium`, `High`, `Turbo`), presets (`Auto`, `Sleep`, `Manual`) |
 | `switch` | **PlasmaWave** | Toggle Winix PlasmaWave ionization |
+| `switch` | **Restore after power outage** | Automatically resumes the purifier's previous mode/speed after a power outage cold boot (configuration, default on) |
 | `sensor` | **Air quality** | `Good`, `Fair`, `Poor` (matches front/top LED indicator) |
 | `sensor` | **Filter life** | Remaining HEPA filter lifetime (`%`) |
 | `sensor` | **Air quality sensor** | Raw particle/odor sensor reading (`S08`) |

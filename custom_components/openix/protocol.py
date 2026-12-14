@@ -262,6 +262,49 @@ class PurifierState:
     def is_sleep(self) -> bool:
         return self.power and self.fan_speed == FAN_SLEEP
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize state snapshot for persistence across Home Assistant restarts."""
+        return {
+            "has_status": self.has_status,
+            "power": self.power,
+            "mode": self.mode,
+            "fan_speed": self.fan_speed,
+            "plasmawave": self.plasmawave,
+            "air_quality": self.air_quality,
+            "air_quality_raw": self.air_quality_raw,
+            "ambient_light": self.ambient_light,
+            "filter_hours": self.filter_hours,
+            "rated_hours": self.rated_hours,
+            "wifi_version": self.wifi_version,
+            "mcu_version": self.mcu_version,
+            "indicator_code": self.indicator_code,
+            "last_reported": self.last_reported,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PurifierState:
+        """Restore a persisted PurifierState snapshot safely."""
+        mode = data.get("mode")
+        fan_speed = data.get("fan_speed")
+        aqi = data.get("air_quality")
+        rated = _parse_int(data.get("rated_hours"))
+        return cls(
+            has_status=bool(data.get("has_status", False)),
+            power=bool(data.get("power", False)),
+            mode=mode if mode in (MODE_AUTO, MODE_MANUAL) else MODE_AUTO,
+            fan_speed=fan_speed if fan_speed in CODE_TO_FAN_SPEED.values() else FAN_OFF,
+            plasmawave=bool(data.get("plasmawave", False)),
+            air_quality=aqi if aqi in AQI_CODE_TO_LEVEL.values() else None,
+            air_quality_raw=_parse_int(data.get("air_quality_raw")),
+            ambient_light=_parse_int(data.get("ambient_light")),
+            filter_hours=_parse_int(data.get("filter_hours")),
+            rated_hours=rated if rated and rated > 0 else C545_DEFAULT_RATED_HOURS,
+            wifi_version=str(data["wifi_version"]) if data.get("wifi_version") else None,
+            mcu_version=str(data["mcu_version"]) if data.get("mcu_version") else None,
+            indicator_code=str(data["indicator_code"]) if data.get("indicator_code") else None,
+            last_reported=float(data.get("last_reported", 0.0) or 0.0),
+        )
+
 
 def _parse_int(val: Any) -> int | None:
     if isinstance(val, int):
