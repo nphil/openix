@@ -1,21 +1,21 @@
 # Public Home Assistant Onboarding & Custom Firmware Feasibility
 
-> **Status:** Design and feasibility assessment (2026-12-14). Nothing here is deployed or tested on the working bedroom C545 (`aa:bb:cc:11:22:33`). Preserve the bedroom unit as the reference; run any approved live tests on the spare second unit (`aa:bb:cc:44:55:66`) or offline artifacts only.
+> **Status:** Implemented & live-verified across **3 Winix C545 units** (`wifi_ver: 5595`, `7595`, `7596`; `mcu_ver: 1.3.0`) on Home Assistant (`custom_components/openix/` v0.1.5) and the stateless Cloudflare Worker certificate relay (`https://openix.15ch.uk`). Section 4 retains the standalone custom-firmware feasibility assessment.
 
 ## 1. Executive Summary & LCA Verdicts
 
-Closed-case local control works on stock firmware (`wifi_ver: 5595`, `mcu_ver: 1.3.0`), including after unplugging and with internet blocked. Turning that single-unit proof into a simple, public Home Assistant integration requires removing four major setup barriers:
+Closed-case local control works on stock firmware (`wifi_ver: 5595`, `7595`, `7596`; `mcu_ver: 1.3.0`), including after unplugging, Home Assistant restarts, and with outbound Winix cloud traffic blocked. All four original setup barriers have now been eliminated in `custom_components/openix/` and `relay/worker/`:
 
-1. **Manual AWS Console setup** (creating an AWS account, ACM ACME endpoint, IAM role, EAB credentials, and DNS CNAME).
-2. **Double pairing & Winix Smart timing** (currently starting Winix Smart setup before running `softap_provision.py`).
-3. **Manual phone/Termux CLI steps & port/IP fragility** (single-IP allowlist and port `8883` colliding with Mosquitto).
-4. **Manual 45-day certificate rotation** (no automated renewal yet).
+1. **Zero manual AWS Console setup:** Default Quick Setup uses the stateless Cloudflare Worker CSR relay (`https://openix.15ch.uk`, base domain `ox.15ch.uk`, `$0/month`) while keeping every user's RSA-2048 private key strictly inside Home Assistant. Users can also bring their own domain via AWS ACM Public ACME or manual PEMs.
+2. **Single-pass, zero-Winix-cloud pairing:** On-demand local HTTPS `/auth` (`:443`) mints a 25-year local `deviceCert` + PKCS#1 `privateKey` per purifier with zero Winix Smart app, zero Winix account, and zero Winix server calls.
+3. **Guided multi-unit hub & zero port collisions:** In-process Python `asyncio` TLS 1.2 mTLS broker (`requirements: []`) auto-picks a free port (default `8894`, clear of Mosquitto), validates DNS & ports before setup, serves zero-install Mac/Linux (`/openix/pair.py`) and Windows PowerShell (`/openix/pair.ps1`) helpers, and authenticates multiple purifiers via strict local mTLS (immune to DHCP IP changes).
+4. **Hands-off certificate renewal & outage resilience:** Automatic renewal 15 days before expiry with live TLS hot-reload, offline-first broker startup, persisted state across HA restarts, and automatic post-outage recovery.
 
-| Capability / Option | Current LCA Verdict | Blocking Unknown or Gate |
+| Capability / Option | Current LCA Verdict | Implementation & Verified Evidence |
 | :--- | :--- | :--- |
-| Daily control & telemetry | **Local** (verified on 2 units: `wifi_ver` `5595` & `7596`) | Needs self-contained HACS HA integration & auto-renew |
-| 100% Winix-cloud-free single-pass setup + strict mTLS | **Verified live on spare unit (Exp. 12)** | Zero Winix app, zero Winix account, zero Winix servers; local `:443` `/auth` mints 25-year local `deviceCert`/`privateKey` verified via strict mTLS on `:8884` (`handshakeTimeout >= 30 s`) |
-| Eliminating manual AWS Console setup | **Amazon Root CA 1 confirmed mandatory (Exp. 11)** | Let's Encrypt `classic` RSA-2048 rejected 2/2 (`unknown_ca`); automate Amazon cert renewal via Managed CSR Relay (zero AWS account) or 1-click BYO-AWS CloudFormation |
+| Daily control & telemetry | **Shipped & live-verified** (`wifi_ver` `5595`, `7595`, `7596`) | Self-contained HACS integration (`custom_components/openix/`, `requirements: []`), ~73–178 ms local mTLS round-trip |
+| 100% Winix-cloud-free single-pass setup + strict mTLS | **Shipped & live-verified** (3 production units) | Zero Winix app/account/cloud; local `:443` `/auth` mints 25-year local `deviceCert`/`privateKey` verified via strict mTLS on `:8894` (`ssl_handshake_timeout = 45 s`) |
+| Eliminating manual AWS Console setup | **Shipped & live-verified** (Amazon Root CA 1 mandatory) | Let's Encrypt rejected 2/2 (`unknown_ca`); Tier 1 stateless Cloudflare Worker relay (`https://openix.15ch.uk`), Tier 2 BYO AWS ACME, and Tier 3 BYO Cert all shipped with auto-renewal |
 | Closed-case custom firmware on `WFM60-SFP201` | **Unsupported / blocked** | Proprietary I&C SoC, no public SDK/bootloader/signing docs, no closed-case recovery |
 | Open-case ESPHome UART bridge (`mill1000/esphome-winix-c545`) | **Viable separate DIY option** | Requires opening case, matching Display PBA Rev 1.0, level shifter + ESP32/Pico W |
 
@@ -142,19 +142,15 @@ Evaluated strictly under **LCA Section 7** (four separate claims: *local command
 
 ---
 
-## 5. Self-Contained Home Assistant Integration (HACS) Blueprint & Next Steps
+## 5. Shipped Self-Contained Home Assistant Integration (`custom_components/openix/`)
 
-All protocol unknowns are now resolved live on stock hardware (`wifi_ver: 5595` and `7596`). The working bedroom C545 (`aa:bb:cc:11:22:33`) remains untouched as the reference; temporary spare-unit listeners, DNS records, and tablet scripts are cleaned up.
+All protocol layers and onboarding flows are shipped in `custom_components/openix/` (`v0.1.5`, `https://github.com/nphil/openix`) and verified live across **3 Winix C545 units** (`wifi_ver: 5595`, `7595`, `7596`; `mcu_ver: 1.3.0`):
 
-### Verified Self-Contained HACS Architecture (`custom_components/openix/`)
-1. **In-process Python `asyncio` TLS 1.2 MQTT 3.1.1 server (default port `8884`):** Zero external Node.js/Mosquitto dependency, zero port `8883` conflict, `handshakeTimeout >= 30 s`, strict mTLS verifying each purifier's locally-minted 25-year `deviceCert` against HA's `Openix Local Device CA` (multi-unit, immune to DHCP IP changes).
-2. **On-demand local HTTPS `/auth` provisioning endpoint (started only during Config Flow pairing, default `:443` or configurable `:18443` if verified):** Serves Request #1 + Request #2 locally, minting a unique `deviceCert` + PKCS#1 `privateKey` per purifier with **zero Winix cloud calls, zero Winix Smart app, zero Winix account**.
-3. **Hands-off Amazon Root CA 1 certificate lifecycle (auto-renewed every ~30 days inside HA):**
-   - **Tier 1 (zero-AWS public default):** Managed stateless Openix CSR relay (local RSA-2048 private key never leaves HA).
-   - **Tier 2 (self-sovereign BYO-AWS):** One-click AWS CloudFormation template + built-in ACME auto-renewal (using saved ACME account key, zero stored IAM credentials).
-   - **Tier 3 (BYO compatible cert):** Manual PEM paths with automated `check_broker_tls` preflight.
-4. **Guided pairing UX:** HA Config Flow runs preflight checks (cert validity/expiry, DNS + rebinding check, port availability) and drives a single SoftAP pass (`DP0100`–`DP0400`) via an optional HA host Wi-Fi adapter, one-command laptop helper (`uvx openix-pair`), or future tiny Android/iOS QR companion app.
-5. **Remaining pre-release checks (on the spare unit only):**
-   - Test whether `uri02` honors a non-443 HTTPS port (e.g., `https://<host>:8885/auth`) so HA doesn't need root/port-443 privileges during pairing!
-   - Rehearse full stock rollback (`Winix Smart` re-pairing) on the spare unit.
-   - Build and test hands-off automatic ACME certificate renewal & zero-re-pair hot-reload.
+1. **In-process Python `asyncio` TLS 1.2 MQTT 3.1.1 broker (`mqtt_server.py`, default port `8894`):** Zero external Node.js/Mosquitto dependency, automatic free-port pre-check (avoiding Mosquitto `8883`/`8884`), `ssl_handshake_timeout = 45 s`, OS TCP keepalive + `TCP_USER_TIMEOUT` (~60 s dead-socket detection), and strict mTLS verifying each purifier's 25-year `deviceCert` against HA's `Openix Local Device CA` (multi-unit, immune to DHCP IP changes).
+2. **On-demand local HTTPS `/auth` provisioning endpoint (`auth_server.py`, default `:443`):** Opened only during Config Flow pairing, serves Request #1 + Request #2 locally (compact JSON with PKCS#1 `BEGIN RSA PRIVATE KEY`), minting unique per-purifier credentials with **zero Winix cloud calls, zero Winix Smart app, zero Winix account**.
+3. **Hands-off Amazon Root CA 1 certificate lifecycle (`certs.py`, `acme.py`, `hub.py`):** Auto-renews 15 days before expiry with live TLS hot-reload, offline-first broker startup, and 15-minute outage retry backoff across all three modes:
+   - **Tier 1 (Quick Setup default):** Stateless Cloudflare Worker CSR relay (`relay/worker/`, live at `https://openix.15ch.uk`, base domain `ox.15ch.uk`, `$0/month`). Accepts both self-signed and Starfield G2 cross-signed Amazon Root CA 1 chains returned by AWS ACM Public ACME (`SHA-256 87dcd4dc…`).
+   - **Tier 2 (Your Own Domain — AWS ACME):** Built-in RFC 8555 + EAB ACME client inside Home Assistant; EAB credentials are used once and not stored.
+   - **Tier 3 (Your Own Domain — Manual Cert):** Manual PEM input with full offline C545 compatibility checks.
+4. **Guided pairing & animated dashboard card (`config_flow.py`, `provisioning.py`, `www/openix-card.js`):** Live direct-router UDP DNS check (bypasses `hassio_dns` negative cache with Pi-hole/AdGuard fallback), zero-install Mac/Linux (`/openix/pair.py`) and Windows PowerShell (`/openix/pair.ps1`) helpers, persisted device state across restarts (`openix.device_states`), optional per-purifier automatic power-outage resume (`Restore after power outage` switch), and auto-registered hardware-accurate animated `openix-card`.
+5. **Future nice-to-have improvements:** Optional non-443 `uri02` port testing (for HA hosts where `:443` is permanently occupied) and an optional lightweight native iOS/Android pairing companion app (since mobile browsers block raw TCP to `192.168.43.1:47000`).
