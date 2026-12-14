@@ -25,6 +25,8 @@ from .const import (
     DEFAULT_CLIENT_IDLE_TIMEOUT_S,
     DEFAULT_COMMAND_TIMEOUT_S,
     DEFAULT_HANDSHAKE_TIMEOUT_S,
+    MAX_CLIENT_IDLE_TIMEOUT_S,
+    POWER_OUTAGE_BOOT_WINDOW_S,
 )
 from .protocol import (
     CONTROL_TOPIC_RE,
@@ -64,6 +66,15 @@ class _PendingCommand:
     future: asyncio.Future[bool]
 
 
+@dataclass(frozen=True)
+class PowerOutageSnapshot:
+    """Pre-outage operating state to restore after a cold boot."""
+
+    mode: str
+    fan_speed: str
+    plasmawave: bool
+
+
 @dataclass
 class OpenixDevice:
     """Live connection and decoded state for one Winix C545 purifier."""
@@ -78,6 +89,12 @@ class OpenixDevice:
     connected: bool = False
     last_seen: float = 0.0
     state: PurifierState = field(default_factory=PurifierState)
+    restore_after_power_loss: bool = True
+    session_connected_at: float = 0.0
+    session_saw_a240: bool = False
+    session_saw_a210: bool = False
+    session_first_a210_off: bool = False
+    resume_candidate: PowerOutageSnapshot | None = None
     writer: asyncio.StreamWriter | None = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cmd_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -124,6 +141,27 @@ def _mac_from_cn(cn: str) -> str:
     return ""
 
 
+def _configure_client_socket(raw_sock: Any) -> None:
+    """Enable low-latency TCP_NODELAY and fast dead-peer detection via TCP keepalive."""
+    if raw_sock is None:
+        return
+    for level, opt, val in (
+        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPIDLE", None), 30),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPINTVL", None), 10),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPCNT", None), 3),
+        # Detect half-open dead sockets quickly when sending a command (15 s on Linux)
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_USER_TIMEOUT", None), 15000),
+    ):
+        if opt is None:
+            continue
+        try:
+            raw_sock.setsockopt(level, opt, val)
+        except OSError:
+            pass
+
+
 class OpenixMqttServer:
     """Pure-Python multi-device TLS 1.2 mTLS MQTT 3.1.1 broker."""
 
@@ -136,6 +174,7 @@ class OpenixMqttServer:
         on_device_new: Callable[[OpenixDevice], None] | None = None,
         on_device_update: Callable[[OpenixDevice], None] | None = None,
         on_pairing_device_connected: Callable[[OpenixDevice], None] | None = None,
+        on_power_outage_boot: Callable[[OpenixDevice, PowerOutageSnapshot], None] | None = None,
     ) -> None:
         self._certs = cert_store
         self.bind_host = bind_host
@@ -143,6 +182,7 @@ class OpenixMqttServer:
         self._on_device_new = on_device_new
         self._on_device_update = on_device_update
         self._on_pairing_device_connected = on_pairing_device_connected
+        self._on_power_outage_boot = on_power_outage_boot
         self.devices: dict[str, OpenixDevice] = {}
         self._server: asyncio.AbstractServer | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
@@ -158,16 +198,25 @@ class OpenixMqttServer:
         mac_hint: str = "",
         wifi_version: str | None = None,
         mcu_version: str | None = None,
+        restored_state: PurifierState | None = None,
+        restore_after_power_loss: bool | None = None,
     ) -> OpenixDevice:
-        """Pre-register a known purifier from the HA device registry on startup."""
+        """Pre-register a known purifier from storage / HA device registry on startup."""
         dev = self.devices.get(device_id)
         if dev is None:
             dev = OpenixDevice(device_id=device_id, mac_hint=mac_hint)
-            if wifi_version:
-                dev.state.wifi_version = wifi_version
-            if mcu_version:
-                dev.state.mcu_version = mcu_version
             self.devices[device_id] = dev
+        elif mac_hint and not dev.mac_hint:
+            dev.mac_hint = mac_hint
+
+        if restored_state is not None and not dev.state.has_status:
+            dev.state = restored_state
+        if restore_after_power_loss is not None:
+            dev.restore_after_power_loss = restore_after_power_loss
+        if wifi_version and not dev.state.wifi_version:
+            dev.state.wifi_version = wifi_version
+        if mcu_version and not dev.state.mcu_version:
+            dev.state.mcu_version = mcu_version
         return dev
 
     async def async_start(self) -> None:
@@ -240,13 +289,8 @@ class OpenixMqttServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        # Disable Nagle's algorithm for minimal command latency (~111 ms round-trip)
-        raw_sock = writer.get_extra_info("socket")
-        if raw_sock is not None:
-            try:
-                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
+        # Disable Nagle's algorithm and enable OS TCP keepalive for fast outage detection
+        _configure_client_socket(writer.get_extra_info("socket"))
 
         peer = writer.get_extra_info("peername")
         peer_ip = peer[0] if isinstance(peer, tuple) and peer else "unknown"
@@ -271,7 +315,7 @@ class OpenixMqttServer:
             conn = parse_mqtt_connect(first[2])
             keepalive = int(conn.get("keepalive", 60))
             if keepalive > 0:
-                idle_timeout = max(90.0, keepalive * 2.5)
+                idle_timeout = min(MAX_CLIENT_IDLE_TIMEOUT_S, max(90.0, keepalive * 2.5))
             writer.write(build_mqtt_connack(0))
             await writer.drain()
 
@@ -412,6 +456,19 @@ class OpenixMqttServer:
             dev.mac_hint = mac_hint
         dev.connected = True
         dev.last_seen = time.time()
+        dev.session_connected_at = time.monotonic()
+        dev.session_saw_a240 = False
+        dev.session_saw_a210 = False
+        dev.session_first_a210_off = False
+        # Snapshot pre-disconnect running state so a cold boot after power loss can resume cleanly
+        if dev.state.has_status and dev.state.power:
+            dev.resume_candidate = PowerOutageSnapshot(
+                mode=dev.state.mode,
+                fan_speed=dev.state.fan_speed,
+                plasmawave=dev.state.plasmawave,
+            )
+        else:
+            dev.resume_candidate = None
 
         _LOGGER.info(
             "Winix C545 %s subscribed from %s (cn=%s)",
@@ -491,6 +548,33 @@ class OpenixMqttServer:
 
         matched = apply_winix_event(bound_device.state, api_no, attrs)
 
+        # Detect cold boot after a power outage: Winix C545 emits A240 (version/lifetime,
+        # sent only on boot) AND an initial A210 with A02="0" (hardware defaults to OFF).
+        within_boot = (
+            time.monotonic() - bound_device.session_connected_at
+        ) <= POWER_OUTAGE_BOOT_WINDOW_S
+        if api_no == "A240" and within_boot:
+            bound_device.session_saw_a240 = True
+        elif api_no == "A210":
+            if not bound_device.session_saw_a210:
+                bound_device.session_saw_a210 = True
+                if bound_device.state.power:
+                    bound_device.resume_candidate = None
+                elif within_boot:
+                    bound_device.session_first_a210_off = True
+            else:
+                bound_device.resume_candidate = None
+
+        if (
+            bound_device.resume_candidate is not None
+            and bound_device.session_saw_a240
+            and bound_device.session_first_a210_off
+        ):
+            snapshot = bound_device.resume_candidate
+            bound_device.resume_candidate = None
+            if bound_device.restore_after_power_loss and self._on_power_outage_boot:
+                self._on_power_outage_boot(bound_device, snapshot)
+
         # Complete awaiting command confirmation immediately on matching A210
         pending = bound_device.pending
         if pending and api_no == "A210" and matched.get(pending.attr_key) == pending.attr_value:
@@ -527,6 +611,8 @@ class OpenixMqttServer:
         async with dev.cmd_lock:
             if not dev.connected or dev.writer is None:
                 raise ConnectionError(f"Winix C545 {device_id} disconnected before send")
+            # Explicit user/automation commands always supersede any pending outage resume
+            dev.resume_candidate = None
 
             payload = build_a211_command(
                 dev.device_id, dev.device_group, attr_key, attr_value, model_id=dev.model_id

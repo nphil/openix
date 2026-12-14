@@ -181,6 +181,9 @@
     "switch": {
       "plasmawave": {
         "name": "PlasmaWave"
+      },
+      "restore_after_power_loss": {
+        "name": "Restore after power outage"
       }
     },
     "sensor": {

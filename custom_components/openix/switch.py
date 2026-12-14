@@ -6,6 +6,7 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -23,7 +24,10 @@ async def async_setup_entry(
         hass,
         entry,
         async_add_entities,
-        lambda hub, device_id: [OpenixPlasmaWaveSwitch(hub, device_id)],
+        lambda hub, device_id: [
+            OpenixPlasmaWaveSwitch(hub, device_id),
+            OpenixRestorePowerSwitch(hub, device_id),
+        ],
     )
 
 
@@ -47,3 +51,28 @@ class OpenixPlasmaWaveSwitch(OpenixEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.hub.async_set_plasmawave(self.device_id, False)
+
+
+class OpenixRestorePowerSwitch(OpenixEntity, SwitchEntity):
+    """Configuration toggle to automatically resume a purifier after a power outage."""
+
+    _attr_translation_key = "restore_after_power_loss"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, hub: OpenixHub, device_id: str) -> None:
+        super().__init__(hub, device_id, "restore_after_power_loss")
+
+    @property
+    def available(self) -> bool:
+        return self.device_id in self.hub.devices
+
+    @property
+    def is_on(self) -> bool:
+        dev = self.hub.devices.get(self.device_id)
+        return bool(dev and dev.restore_after_power_loss)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.hub.async_set_restore_after_power_loss(self.device_id, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.hub.async_set_restore_after_power_loss(self.device_id, False)

@@ -116,6 +116,6 @@ class OpenixSensorEntity(OpenixEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         dev = self.hub.devices.get(self.device_id)
-        if not dev or not dev.has_status:
+        if not dev:
             return None
         return self.entity_description.value_fn(dev)

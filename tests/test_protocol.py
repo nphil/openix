@@ -125,6 +125,45 @@ def test_winix_state_reconciliation_and_sleep_quirks() -> None:
     assert st.fan_speed == "off"
 
 
+def test_purifier_state_persistence_roundtrip() -> None:
+    st = PurifierState()
+    apply_winix_event(st, "A240", {"P01": "6480", "V01": "5595", "V02": "1.3.0"})
+    apply_winix_event(
+        st,
+        "A210",
+        {
+            "A02": "1",
+            "A03": "01",
+            "A04": "02",
+            "A07": "1",
+            "A21": "4038",
+            "S07": "01",
+            "S08": "19",
+            "S14": "32",
+        },
+    )
+    restored = PurifierState.from_dict(st.to_dict())
+    assert restored.has_status is True
+    assert restored.power is True
+    assert restored.mode == "auto"
+    assert restored.fan_speed == "medium"
+    assert restored.plasmawave is True
+    assert restored.air_quality == "good"
+    assert restored.air_quality_raw == 19
+    assert restored.ambient_light == 32
+    assert restored.filter_hours == 4038
+    assert restored.rated_hours == 6480
+    assert restored.wifi_version == "5595"
+    assert restored.mcu_version == "1.3.0"
+
+    # Corrupt/unknown persisted fields fall back cleanly without raising
+    fallback = PurifierState.from_dict({"has_status": True, "mode": "bogus", "fan_speed": "99", "rated_hours": "0"})
+    assert fallback.has_status is True
+    assert fallback.mode == "auto"
+    assert fallback.fan_speed == "off"
+    assert fallback.rated_hours == 6480
+
+
 def test_build_a211_command() -> None:
     raw = build_a211_command("dev123", "Air01", "A04", "05")
     obj = json.loads(raw.decode("utf-8"))

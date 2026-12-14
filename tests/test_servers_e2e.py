@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "custom_components"))
 
 from openix.auth_server import OpenixAuthServer  # noqa: E402
 from openix.certs import OpenixCertStore  # noqa: E402
-from openix.mqtt_server import OpenixMqttServer  # noqa: E402
+from openix.mqtt_server import OpenixMqttServer, PowerOutageSnapshot  # noqa: E402
 from openix.protocol import (  # noqa: E402
     MQTT_CONNACK,
     MQTT_CONNECT,
@@ -31,6 +31,7 @@ from openix.protocol import (  # noqa: E402
     MQTT_PUBLISH,
     MQTT_SUBACK,
     MQTT_SUBSCRIBE,
+    PurifierState,
     build_mqtt_puback,
     build_mqtt_publish,
     parse_mqtt_publish,
@@ -326,3 +327,154 @@ def test_generated_pair_script_compiles_cleanly() -> None:
     assert "u-abcdef123456.ox.15ch.uk" in ps1
     assert "8894" in ps1
     assert "System.Security.Cryptography.Aes" in ps1
+
+
+def test_a100_reconnect_preserves_state_and_power_outage_cold_boot_triggers_resume() -> None:
+    async def _run() -> None:
+        cert_store = OpenixCertStore(_MemoryStore())
+        await cert_store.async_load()
+        srv_cert_pem = _seed_test_server_cert(cert_store, host="localhost")
+        dev_cert_pem, dev_key_pem = cert_store.mint_device_credentials("AABBCC112233")
+
+        boot_events: list[tuple[str, PowerOutageSnapshot]] = []
+        mqtt_srv = OpenixMqttServer(
+            cert_store,
+            bind_host="127.0.0.1",
+            port=0,
+            on_power_outage_boot=lambda dev, snap: boot_events.append((dev.device_id, snap)),
+        )
+        # Seed persisted state from before HA restart / outage
+        dev_id = "AABBCC112233_outage"
+        mqtt_srv.seed_device(
+            dev_id,
+            mac_hint="AA:BB:CC:11:22:33",
+            restored_state=PurifierState(
+                has_status=True,
+                power=True,
+                mode="manual",
+                fan_speed="high",
+                plasmawave=True,
+                air_quality="good",
+                filter_hours=4038,
+                rated_hours=6480,
+                wifi_version="5595",
+                mcu_version="1.3.0",
+            ),
+            restore_after_power_loss=True,
+        )
+        await mqtt_srv.async_start()
+        assert mqtt_srv._server is not None
+        mqtt_port = mqtt_srv._server.sockets[0].getsockname()[1]
+
+        async def _connect_mock() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            with tempfile.TemporaryDirectory() as td:
+                cpath = Path(td) / "dev.crt"
+                kpath = Path(td) / "dev.key"
+                cpath.write_text(dev_cert_pem, encoding="ascii")
+                kpath.write_text(dev_key_pem, encoding="ascii")
+                os.chmod(kpath, 0o600)
+
+                cli_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                cli_ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                cli_ctx.set_ciphers("AES128-SHA256:AES256-SHA256")
+                cli_ctx.load_verify_locations(cadata=srv_cert_pem)
+                cli_ctx.load_cert_chain(certfile=str(cpath), keyfile=str(kpath))
+
+                reader, writer = await asyncio.open_connection(
+                    "127.0.0.1", mqtt_port, ssl=cli_ctx, server_hostname="localhost"
+                )
+            writer.write(_build_connect_pkt("c545-outage"))
+            await writer.drain()
+            assert (await read_mqtt_packet(reader))[0] == MQTT_CONNACK
+            writer.write(_build_subscribe_pkt(1, f"Winix/Control/Air01/C545/{dev_id}"))
+            await writer.drain()
+            assert (await read_mqtt_packet(reader))[0] == MQTT_SUBACK
+            return reader, writer
+
+        try:
+            # 1) HA-restart reconnect: purifier sends ONLY A100 (no A210, no A240).
+            #    Restored state must stay immediately available, and NO outage resume fires!
+            r1, w1 = await _connect_mock()
+            a100 = json.dumps(
+                {
+                    "header": {"deviceId": dev_id},
+                    "values": {"apiNo": "A100", "deviceGroup": "Air01", "modelId": "C545"},
+                }
+            ).encode()
+            w1.write(build_mqtt_publish(f"Winix/Conn/Air01/C545/{dev_id}", a100, qos=1, packet_id=2))
+            await w1.drain()
+            assert (await read_mqtt_packet(r1))[0] == MQTT_PUBACK
+            await asyncio.sleep(0.05)
+
+            dev = mqtt_srv.devices[dev_id]
+            assert dev.connected is True
+            assert dev.has_status is True
+            assert dev.state.power is True
+            assert dev.state.fan_speed == "high"
+            assert dev.state.filter_hours == 4038
+            assert boot_events == []
+
+            w1.close()
+            await w1.wait_closed()
+            await asyncio.sleep(0.05)
+
+            # 2) True power-outage cold boot: purifier reconnects and sends A210 (A02="0", A04="00")
+            #    followed by A240 (version/lifetime). Outage resume must trigger ONCE with snapshot!
+            r2, w2 = await _connect_mock()
+            a210_off = json.dumps(
+                {
+                    "header": {"deviceId": dev_id},
+                    "values": {
+                        "apiNo": "A210",
+                        "deviceGroup": "Air01",
+                        "modelId": "C545",
+                        "attributes": {"A02": "0", "A03": "02", "A04": "00", "A07": "0", "A21": "4038"},
+                    },
+                }
+            ).encode()
+            a240 = json.dumps(
+                {
+                    "header": {"deviceId": dev_id},
+                    "values": {
+                        "apiNo": "A240",
+                        "deviceGroup": "Air01",
+                        "modelId": "C545",
+                        "attributes": {"P01": "6480", "V01": "5595", "V02": "1.3.0"},
+                    },
+                }
+            ).encode()
+            w2.write(build_mqtt_publish(f"Winix/Event/Air01/C545/{dev_id}", a210_off, qos=1, packet_id=3))
+            w2.write(build_mqtt_publish(f"Winix/Event/Air01/C545/{dev_id}", a240, qos=1, packet_id=4))
+            await w2.drain()
+            assert (await read_mqtt_packet(r2))[0] == MQTT_PUBACK
+            assert (await read_mqtt_packet(r2))[0] == MQTT_PUBACK
+            await asyncio.sleep(0.05)
+
+            assert len(boot_events) == 1
+            assert boot_events[0][0] == dev_id
+            assert boot_events[0][1] == PowerOutageSnapshot(
+                mode="manual", fan_speed="high", plasmawave=True
+            )
+
+            # 3) If purifier was OFF before power outage, cold boot must NOT trigger resume!
+            w2.close()
+            await w2.wait_closed()
+            await asyncio.sleep(0.05)
+            dev.state.power = False
+
+            r3, w3 = await _connect_mock()
+            w3.write(build_mqtt_publish(f"Winix/Event/Air01/C545/{dev_id}", a240, qos=1, packet_id=5))
+            w3.write(build_mqtt_publish(f"Winix/Event/Air01/C545/{dev_id}", a210_off, qos=1, packet_id=6))
+            await w3.drain()
+            assert (await read_mqtt_packet(r3))[0] == MQTT_PUBACK
+            assert (await read_mqtt_packet(r3))[0] == MQTT_PUBACK
+            await asyncio.sleep(0.05)
+            assert len(boot_events) == 1
+
+            w3.close()
+            await w3.wait_closed()
+        finally:
+            await asyncio.wait_for(mqtt_srv.async_stop(), timeout=3.0)
+
+    asyncio.run(_run())
