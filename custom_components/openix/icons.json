@@ -1,0 +1,45 @@
+{
+  "entity": {
+    "fan": {
+      "purifier": {
+        "default": "mdi:air-purifier"
+      }
+    },
+    "switch": {
+      "plasmawave": {
+        "default": "mdi:creation"
+      }
+    },
+    "sensor": {
+      "air_quality": {
+        "default": "mdi:air-filter"
+      },
+      "air_quality_raw": {
+        "default": "mdi:molecule"
+      },
+      "ambient_light": {
+        "default": "mdi:brightness-6"
+      },
+      "filter_life": {
+        "default": "mdi:air-filter"
+      },
+      "filter_hours": {
+        "default": "mdi:clock-outline"
+      },
+      "wifi_firmware": {
+        "default": "mdi:chip"
+      },
+      "mcu_firmware": {
+        "default": "mdi:cpu-32-bit"
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "default": "mdi:lan-connect"
+      },
+      "filter_replacement": {
+        "default": "mdi:alert-circle-outline"
+      }
+    }
+  }
+}

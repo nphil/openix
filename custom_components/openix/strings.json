@@ -1,0 +1,218 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set Up Openix (Local Winix C545)",
+        "description": "Stock Winix C545 firmware requires an Amazon Root CA 1 TLS certificate. Choose Quick Setup (zero AWS account, your private key stays inside Home Assistant) or use your own domain.",
+        "data": {
+          "cert_mode": "Certificate & Domain Mode"
+        }
+      },
+      "relay": {
+        "title": "Quick Setup (Zero AWS / Zero Domain)",
+        "description": "Openix will generate a private key locally inside Home Assistant and request a free Amazon Root CA 1 certificate for your unique subdomain. Your private key never leaves Home Assistant.\n\nLast detail: {error_detail}",
+        "data": {
+          "relay_url": "Openix Certificate Relay URL",
+          "mqtt_port": "Local mTLS MQTT Port (default 8884 avoids Mosquitto)",
+          "auth_port": "Temporary Local Pairing Port (default 443)"
+        }
+      },
+      "aws_acme": {
+        "title": "Your Own Domain — AWS ACM Public ACME",
+        "description": "Use your own domain with your own AWS ACM Public ACME endpoint. Openix registers a local account key and auto-renews your certificate every 30 days. Your EAB credentials are used once and not stored.\n\nLast detail: {error_detail}",
+        "data": {
+          "broker_host": "Your Broker Hostname (e.g. openix.yourdomain.com)",
+          "acme_directory": "AWS ACME Directory URL",
+          "acme_eab_kid": "EAB Key ID (required for first registration)",
+          "acme_eab_hmac": "EAB HMAC Key (required for first registration)",
+          "mqtt_port": "Local mTLS MQTT Port",
+          "auth_port": "Temporary Local Pairing Port"
+        }
+      },
+      "manual": {
+        "title": "Your Own Domain — Bring Your Own Certificate",
+        "description": "Paste an RSA-2048 certificate chain rooted at Amazon Root CA 1 (with Key Encipherment) and its matching private key. Openix verifies compatibility offline.\n\nLast detail: {error_detail}",
+        "data": {
+          "broker_host": "Your Broker Hostname (e.g. openix.yourdomain.com)",
+          "manual_cert_pem": "Full Certificate Chain PEM (fullchain.pem)",
+          "manual_key_pem": "Private Key PEM (RSA 2048)",
+          "mqtt_port": "Local mTLS MQTT Port",
+          "auth_port": "Temporary Local Pairing Port"
+        }
+      },
+      "dns_check": {
+        "title": "Point Local Router DNS to Home Assistant",
+        "description": "Your Amazon Root CA 1 certificate is ready!\n\nAdd one local DNS A-record in your router (UniFi, Pi-hole, AdGuard Home, pfSense, etc.):\n\n`{broker_host}` → `{ha_ip}`\n\n**Live DNS check:** {dns_status}\n\nClick **Submit** once added (or check the box below if DNS is only set on your IoT VLAN).",
+        "data": {
+          "skip_dns_check": "Continue even if Home Assistant cannot resolve this name yet (split/VLAN DNS)"
+        }
+      }
+    },
+    "error": {
+      "relay_unreachable": "Could not reach the certificate relay. Check internet access or relay URL.",
+      "relay_error": "The certificate relay returned an error. See detail above.",
+      "relay_rate_limited": "Daily certificate limit reached on the relay. Try again later.",
+      "acme_unreachable": "Could not reach the AWS ACME directory URL.",
+      "acme_auth_failed": "AWS ACME rejected your EAB Key ID / HMAC Key.",
+      "acme_domain_pending": "Your domain's AWS ACM validation CNAME is not active yet.",
+      "acme_order_failed": "AWS ACME could not issue the certificate. See detail above.",
+      "acme_timeout": "Timed out waiting for AWS ACME to sign the certificate.",
+      "invalid_cert_pem": "Certificate PEM could not be parsed.",
+      "invalid_key_pem": "Private key PEM could not be parsed.",
+      "cert_not_rsa2048": "Certificate must use an RSA-2048 key (stock Winix C545 requirement).",
+      "key_mismatch": "Private key does not match the leaf certificate.",
+      "cert_no_key_encipherment": "Certificate lacks Key Encipherment usage required by C545 TLS 1.2.",
+      "cert_hostname_mismatch": "Certificate hostname does not match the broker hostname.",
+      "cert_not_amazon_root": "Certificate does not chain to Amazon Root CA 1 (Let's Encrypt and self-signed certs are rejected by stock C545 firmware).",
+      "cert_expired": "Certificate is already expired.",
+      "cert_error": "Certificate setup failed. Check Home Assistant logs for details.",
+      "dns_mismatch": "Local DNS does not point to Home Assistant yet. Add the DNS record in your router, or check the split-DNS box."
+    },
+    "abort": {
+      "already_configured": "Openix hub is already configured. Open Configure on the integration to pair purifiers or adjust settings."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Openix Hub",
+        "menu_options": {
+          "pair_purifier": "Pair a New Winix C545 Purifier (Guided Wizard)",
+          "hub_settings": "Hub Ports & Certificate Status",
+          "change_cert_mode": "Change Domain / Certificate Mode"
+        }
+      },
+      "pair_purifier": {
+        "title": "Guided Winix C545 Pairing Wizard",
+        "description": "**Status:** {status_summary}\n\n**1.** Open the guided pairing page in your browser: `{pair_url}`\n*(or run on any Mac/Linux/Windows/Termux machine while on home Wi-Fi to download the pre-configured script:)*\n`{script_cmd}`\n\n**2.** Hold the **Wi-Fi** button on your C545 for 3 seconds until it blinks.\n**3.** Join the `WINIX SMART` Wi-Fi network and run `python3 openix_pair.py`.\n**4.** Reconnect to home Wi-Fi — your purifier will connect automatically within ~30 seconds.\n\n**Live Pairing Log:**\n```\n{pairing_log}\n```\nError detail: {error_detail}",
+        "data": {
+          "action": "Next step"
+        }
+      },
+      "hub_settings": {
+        "title": "Hub Ports & Certificate Health",
+        "description": "**Active Certificate:** {cert_summary}\n\nOpenix automatically renews Quick Setup and AWS ACME certificates 15 days before expiry.\n\nLast detail: {error_detail}",
+        "data": {
+          "mqtt_port": "Local mTLS MQTT Port",
+          "auth_port": "Temporary Local Pairing Port",
+          "renew_now": "Renew broker certificate now"
+        }
+      },
+      "change_cert_mode": {
+        "title": "Change Domain / Certificate Mode",
+        "description": "Switch between Quick Setup (ox.15ch.uk), your own AWS ACME domain, or a manually supplied Amazon Root CA 1 certificate. Note: changing the broker hostname requires re-pairing purifiers to point at the new hostname.",
+        "data": {
+          "cert_mode": "Certificate & Domain Mode"
+        }
+      },
+      "reconfig_relay": {
+        "title": "Switch to Quick Setup (Certificate Relay)",
+        "description": "Last detail: {error_detail}",
+        "data": {
+          "relay_url": "Openix Certificate Relay URL"
+        }
+      },
+      "reconfig_aws_acme": {
+        "title": "Switch to Your Own Domain (AWS ACME)",
+        "description": "Last detail: {error_detail}",
+        "data": {
+          "broker_host": "Your Broker Hostname",
+          "acme_directory": "AWS ACME Directory URL",
+          "acme_eab_kid": "EAB Key ID",
+          "acme_eab_hmac": "EAB HMAC Key"
+        }
+      },
+      "reconfig_manual": {
+        "title": "Switch to Your Own Domain (Manual Certificate)",
+        "description": "Last detail: {error_detail}",
+        "data": {
+          "broker_host": "Your Broker Hostname",
+          "manual_cert_pem": "Full Certificate Chain PEM",
+          "manual_key_pem": "Private Key PEM"
+        }
+      }
+    },
+    "error": {
+      "auth_port_busy": "Could not open the temporary pairing port (another app may be using port 443). Check Hub Ports & Certificate Status.",
+      "relay_unreachable": "Could not reach the certificate relay.",
+      "relay_error": "Certificate relay returned an error.",
+      "relay_rate_limited": "Relay daily rate limit reached.",
+      "acme_unreachable": "Could not reach AWS ACME directory.",
+      "acme_auth_failed": "AWS ACME rejected EAB credentials.",
+      "acme_domain_pending": "AWS ACM domain validation CNAME is not active yet.",
+      "acme_order_failed": "AWS ACME order failed.",
+      "acme_timeout": "Timed out waiting for AWS ACME.",
+      "invalid_cert_pem": "Invalid certificate PEM.",
+      "invalid_key_pem": "Invalid private key PEM.",
+      "cert_not_rsa2048": "Certificate must be RSA-2048.",
+      "key_mismatch": "Private key does not match certificate.",
+      "cert_no_key_encipherment": "Certificate missing Key Encipherment usage.",
+      "cert_hostname_mismatch": "Certificate SAN does not match hostname.",
+      "cert_not_amazon_root": "Certificate does not chain to Amazon Root CA 1.",
+      "cert_expired": "Certificate is expired.",
+      "cert_error": "Certificate operation failed."
+    },
+    "abort": {
+      "hub_not_running": "Openix hub is not running. Reload the integration first.",
+      "pairing_complete": "Pairing window closed cleanly. Your connected purifiers remain online.",
+      "settings_saved": "Openix settings updated.",
+      "cert_updated": "Certificate updated and reloaded on the local mTLS broker."
+    }
+  },
+  "entity": {
+    "fan": {
+      "purifier": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "Auto",
+              "sleep": "Sleep",
+              "manual": "Manual"
+            }
+          }
+        }
+      }
+    },
+    "switch": {
+      "plasmawave": {
+        "name": "PlasmaWave"
+      }
+    },
+    "sensor": {
+      "air_quality": {
+        "name": "Air quality",
+        "state": {
+          "good": "Good",
+          "fair": "Fair",
+          "poor": "Poor"
+        }
+      },
+      "air_quality_raw": {
+        "name": "Air quality sensor"
+      },
+      "ambient_light": {
+        "name": "Ambient light"
+      },
+      "filter_life": {
+        "name": "Filter life"
+      },
+      "filter_hours": {
+        "name": "Filter hours"
+      },
+      "wifi_firmware": {
+        "name": "Wi-Fi firmware"
+      },
+      "mcu_firmware": {
+        "name": "MCU firmware"
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "name": "Connected"
+      },
+      "filter_replacement": {
+        "name": "Filter replacement"
+      }
+    }
+  }
+}

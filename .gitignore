@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.pem
+*.key
+*.crt
+*.srl
+*.apk
+*.bin
+*.pcap
+*.pcapng
+.DS_Store
+scratch/
+certs/
+node_modules/
+relay/data/

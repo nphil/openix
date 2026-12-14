@@ -1,0 +1,28 @@
+start_pairing:
+  name: Start purifier pairing
+  description: Open the temporary local HTTPS /auth endpoint so a Winix C545 can be paired directly to Home Assistant.
+  fields:
+    duration:
+      name: Duration
+      description: How long (in seconds) to keep the pairing window open before auto-closing.
+      default: 600
+      selector:
+        number:
+          min: 60
+          max: 1800
+          unit_of_measurement: s
+
+stop_pairing:
+  name: Stop purifier pairing
+  description: Immediately close the temporary local HTTPS /auth endpoint.
+
+renew_certificate:
+  name: Renew broker certificate
+  description: Check or force-renew the Amazon Root CA 1 broker certificate and reload the local mTLS listener.
+  fields:
+    force:
+      name: Force renewal
+      description: Issue a fresh certificate even if more than 15 days remain.
+      default: true
+      selector:
+        boolean:

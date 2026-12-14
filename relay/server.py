@@ -1,0 +1,380 @@
+"""Stateless Openix Certificate Relay for zero-AWS Winix C545 onboarding.
+
+Architecture:
+- Each Home Assistant installation generates its own Ed25519 identity keypair and
+  RSA-2048 TLS broker private key locally. Private keys NEVER leave the user's HA.
+- The user's assigned broker hostname is cryptographically derived from their
+  Ed25519 public key:  u-<sha256(pubkey)[:12]>.<OPENIX_BASE_DOMAIN>
+  (e.g. u-a1b2c3d4e5f6.ox.15ch.uk).
+- Because the hostname is bound to the caller's public key, no user database is
+  required and no other installation can claim or renew that hostname.
+- The relay verifies the Ed25519 signature, verifies the CSR is RSA-2048 for ONLY
+  that exact hostname, enforces per-install and per-IP rate limits, submits the CSR
+  to the operator's pre-validated AWS ACM Public ACME endpoint, and returns the
+  signed Amazon Root CA 1 certificate chain.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+from acme_client import (
+    AcmeClient,
+    AcmeError,
+    b64u_decode,
+    dump_account_key_pem,
+    generate_account_key,
+    load_account_key_pem,
+)
+
+logging.basicConfig(
+    level=os.environ.get("OPENIX_LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+_LOGGER = logging.getLogger("openix.relay")
+
+MAX_CLOCK_SKEW_S = 300
+MAX_CSR_BYTES = 16384
+
+
+def derive_hostname(raw_pubkey: bytes, base_domain: str) -> str:
+    """Deterministically bind a 32-byte Ed25519 public key to its subdomain."""
+    if len(raw_pubkey) != 32:
+        raise ValueError("Ed25519 public key must be 32 raw bytes")
+    install_id = hashlib.sha256(raw_pubkey).hexdigest()[:12]
+    return f"u-{install_id}.{base_domain.strip('.').lower()}"
+
+
+def verify_signed_csr(
+    public_key_b64: str,
+    timestamp: int,
+    csr_pem: str,
+    signature_b64: str,
+    base_domain: str,
+    *,
+    now: float | None = None,
+) -> tuple[str, bytes, str]:
+    """Validate an incoming /v1/issue request.
+
+    Returns (expected_hostname, csr_der, install_id).
+    Raises ValueError on any invalid input or signature.
+    """
+    current = time.time() if now is None else now
+    if abs(current - float(timestamp)) > MAX_CLOCK_SKEW_S:
+        raise ValueError("Request timestamp outside allowed ±5 minute window")
+
+    try:
+        raw_pub = b64u_decode(public_key_b64)
+        pub = ed25519.Ed25519PublicKey.from_public_bytes(raw_pub)
+    except Exception as err:  # noqa: BLE001
+        raise ValueError("Invalid Ed25519 public_key_b64") from err
+
+    if len(csr_pem.encode("utf-8")) > MAX_CSR_BYTES:
+        raise ValueError("CSR exceeds maximum allowed size")
+
+    try:
+        csr = x509.load_pem_x509_csr(csr_pem.encode("ascii"))
+    except Exception as err:  # noqa: BLE001
+        raise ValueError("Invalid PEM CSR") from err
+
+    if not csr.is_signature_valid:
+        raise ValueError("CSR self-signature is invalid")
+
+    csr_pub = csr.public_key()
+    if not isinstance(csr_pub, rsa.RSAPublicKey) or csr_pub.key_size != 2048:
+        raise ValueError("CSR must use an RSA-2048 key (required by Winix C545)")
+
+    csr_der = csr.public_bytes(serialization.Encoding.DER)
+    csr_hash = hashlib.sha256(csr_der).hexdigest()
+    expected_msg = f"openix-issue:{int(timestamp)}:{csr_hash}".encode("ascii")
+
+    try:
+        sig = b64u_decode(signature_b64)
+        pub.verify(sig, expected_msg)
+    except (InvalidSignature, ValueError) as err:
+        raise ValueError("Invalid Ed25519 request signature") from err
+
+    expected_host = derive_hostname(raw_pub, base_domain)
+
+    # Enforce strict SAN match: exactly one DNSName equal to expected_host, no IP SANs
+    try:
+        san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound as err:
+        raise ValueError("CSR must include a SubjectAlternativeName extension") from err
+
+    dns_names = [n.lower() for n in san.get_values_for_type(x509.DNSName)]
+    ip_sans = san.get_values_for_type(x509.IPAddress)
+    if ip_sans or dns_names != [expected_host]:
+        raise ValueError(
+            f"CSR SAN must contain only DNS:{expected_host} (got {dns_names})"
+        )
+
+    cns = csr.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+    if cns and cns[0].value.lower() != expected_host:
+        raise ValueError(f"CSR Common Name must match {expected_host}")
+
+    install_id = hashlib.sha256(raw_pub).hexdigest()[:12]
+    return expected_host, csr_der, install_id
+
+
+class SlidingWindowLimiter:
+    """In-memory sliding-window rate limiter with bounded bucket eviction."""
+
+    def __init__(self, max_events: int, window_s: float, *, max_keys: int = 10000) -> None:
+        self._max = max_events
+        self._window = window_s
+        self._max_keys = max_keys
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._ops = 0
+
+    def _prune_expired(self, cutoff: float) -> None:
+        stale = [k for k, q in self._buckets.items() if not q or q[-1] < cutoff]
+        for k in stale:
+            del self._buckets[k]
+        # Hard cap against cardinality floods
+        if len(self._buckets) > self._max_keys:
+            oldest = sorted(self._buckets.items(), key=lambda item: item[1][-1])
+            for k, _ in oldest[: len(self._buckets) - self._max_keys]:
+                del self._buckets[k]
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        cutoff = t - self._window
+        self._ops += 1
+        if self._ops % 256 == 0 or len(self._buckets) > self._max_keys:
+            self._prune_expired(cutoff)
+        q = self._buckets[key]
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= self._max:
+            return False
+        q.append(t)
+        return True
+
+
+class RelayState:
+    """Holds ACME credentials, rate limiters, and HTTP client."""
+
+    def __init__(self) -> None:
+        self.base_domain = os.environ.get("OPENIX_BASE_DOMAIN", "ox.15ch.uk").strip(".").lower()
+        self.directory_url = os.environ.get("OPENIX_ACME_DIRECTORY", "").strip()
+        self.eab_kid = os.environ.get("OPENIX_ACME_EAB_KID", "").strip() or None
+        self.eab_hmac = os.environ.get("OPENIX_ACME_EAB_HMAC", "").strip() or None
+        self.data_dir = Path(os.environ.get("OPENIX_DATA_DIR", "/data"))
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.account_key_path = Path(
+            os.environ.get("OPENIX_ACME_ACCOUNT_KEY_PATH", str(self.data_dir / "account.key"))
+        )
+        self.account_meta_path = self.data_dir / "account.json"
+
+        self.install_limiter = SlidingWindowLimiter(
+            max_events=int(os.environ.get("OPENIX_RATE_PER_INSTALL_DAY", "5")),
+            window_s=86400.0,
+        )
+        self.ip_limiter = SlidingWindowLimiter(
+            max_events=int(os.environ.get("OPENIX_RATE_PER_IP_DAY", "25")),
+            window_s=86400.0,
+        )
+        self.trusted_proxies = {
+            p.strip()
+            for p in os.environ.get("OPENIX_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+            if p.strip()
+        }
+        self._acct_lock = asyncio.Lock()
+        self._session: aiohttp.ClientSession | None = None
+        self._account_key: Any = None
+        self._account_url: str | None = None
+        self._directory_cache: dict[str, Any] | None = None
+
+    def _load_or_create_account_key(self) -> Any:
+        if self.account_key_path.exists():
+            return load_account_key_pem(self.account_key_path.read_text(encoding="ascii"))
+        key = generate_account_key()
+        self.account_key_path.write_text(dump_account_key_pem(key), encoding="ascii")
+        os.chmod(self.account_key_path, 0o600)
+        return key
+
+    def _load_account_url(self) -> str | None:
+        if not self.account_meta_path.exists():
+            return None
+        try:
+            meta = json.loads(self.account_meta_path.read_text(encoding="utf-8"))
+            if meta.get("directory_url") == self.directory_url:
+                return meta.get("account_url")
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _save_account_url(self, account_url: str) -> None:
+        self.account_meta_path.write_text(
+            json.dumps({"directory_url": self.directory_url, "account_url": account_url}),
+            encoding="utf-8",
+        )
+        os.chmod(self.account_meta_path, 0o600)
+
+    async def startup(self, _app: web.Application) -> None:
+        self._session = aiohttp.ClientSession()
+        if not self.directory_url:
+            _LOGGER.warning("OPENIX_ACME_DIRECTORY not set; /v1/issue will return 503")
+            return
+        self._account_key = self._load_or_create_account_key()
+        self._account_url = self._load_account_url()
+        try:
+            await self._ensure_account()
+            _LOGGER.info("ACME account ready for base domain %s", self.base_domain)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.error("ACME startup check failed (will retry on request): %s", err)
+
+    async def shutdown(self, _app: web.Application) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    async def _ensure_account(self) -> tuple[str, dict[str, Any]]:
+        if self._session is None or self._account_key is None:
+            raise AcmeError("Relay ACME backend is not configured")
+        if self._account_url and self._directory_cache:
+            return self._account_url, self._directory_cache
+        async with self._acct_lock:
+            if self._account_url and self._directory_cache:
+                return self._account_url, self._directory_cache
+            client = AcmeClient(
+                self._session,
+                self.directory_url,
+                self._account_key,
+                account_url=self._account_url,
+            )
+            directory = await client._get_directory()
+            url = await client.ensure_account(eab_kid=self.eab_kid, eab_hmac=self.eab_hmac)
+            self._account_url = url
+            self._directory_cache = directory
+            self._save_account_url(url)
+            return url, directory
+
+    async def issue(self, hostname: str, csr_der: bytes) -> dict[str, Any]:
+        if not self.directory_url or self._session is None or self._account_key is None:
+            raise AcmeError("Relay ACME backend is not configured")
+        account_url, directory = await self._ensure_account()
+        # Use a dedicated AcmeClient per request so concurrent orders poll in parallel
+        client = AcmeClient(
+            self._session,
+            self.directory_url,
+            self._account_key,
+            account_url=account_url,
+        )
+        client._directory = directory
+        issued = await client.issue_from_csr(hostname, csr_der)
+        return {
+            "hostname": issued.hostname,
+            "fullchain_pem": issued.fullchain_pem,
+            "not_before": issued.not_before.isoformat(),
+            "not_after": issued.not_after.isoformat(),
+        }
+
+
+def _client_ip(request: web.Request, trusted_proxies: set[str]) -> str:
+    remote = request.remote or "unknown"
+    if remote in trusted_proxies:
+        forwarded = request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return remote
+
+
+def create_app(state: RelayState | None = None) -> web.Application:
+    """Create the aiohttp web application."""
+    relay = state or RelayState()
+    app = web.Application(client_max_size=32768)
+    app["relay"] = relay
+    app.on_startup.append(relay.startup)
+    app.on_cleanup.append(relay.shutdown)
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "ok": True,
+                "service": "openix-cert-relay",
+                "base_domain": relay.base_domain,
+                "acme_configured": bool(relay.directory_url),
+                "acme_ready": bool(relay._account_url),
+            }
+        )
+
+    async def handle_info(request: web.Request) -> web.Response:
+        """Preview the deterministic hostname for a given public key without issuing."""
+        try:
+            body = await request.json()
+            raw_pub = b64u_decode(str(body["public_key_b64"]))
+            hostname = derive_hostname(raw_pub, relay.base_domain)
+        except Exception as err:  # noqa: BLE001
+            return web.json_response({"error": f"Invalid request: {err}"}, status=400)
+        return web.json_response({"hostname": hostname, "base_domain": relay.base_domain})
+
+    async def handle_issue(request: web.Request) -> web.Response:
+        if not relay.directory_url:
+            return web.json_response({"error": "Relay ACME backend not configured"}, status=503)
+
+        ip = _client_ip(request, relay.trusted_proxies)
+        if not relay.ip_limiter.allow(ip):
+            return web.json_response({"error": "Rate limit exceeded for IP"}, status=429)
+
+        try:
+            body = await request.json()
+            hostname, csr_der, install_id = verify_signed_csr(
+                public_key_b64=str(body["public_key_b64"]),
+                timestamp=int(body["timestamp"]),
+                csr_pem=str(body["csr_pem"]),
+                signature_b64=str(body["signature_b64"]),
+                base_domain=relay.base_domain,
+            )
+        except (KeyError, TypeError, ValueError) as err:
+            return web.json_response({"error": str(err)}, status=400)
+
+        if not relay.install_limiter.allow(install_id):
+            return web.json_response(
+                {"error": "Daily issuance limit reached for this installation"},
+                status=429,
+            )
+
+        try:
+            result = await relay.issue(hostname, csr_der)
+        except AcmeError as err:
+            _LOGGER.warning("Issuance failed for %s: %s", hostname, err)
+            return web.json_response({"error": str(err)}, status=502)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.exception("Unexpected issuance error for %s", hostname)
+            return web.json_response({"error": "Internal issuance error"}, status=500)
+
+        _LOGGER.info("Issued Amazon Root CA 1 cert for %s (expires %s)", hostname, result["not_after"])
+        return web.json_response(result, status=200)
+
+    app.router.add_get("/health", handle_health)
+    app.router.add_post("/v1/hostname", handle_info)
+    app.router.add_post("/v1/issue", handle_issue)
+    return app
+
+
+def main() -> None:
+    host = os.environ.get("OPENIX_BIND_HOST", "0.0.0.0")
+    port = int(os.environ.get("OPENIX_BIND_PORT", "8080"))
+    web.run_app(create_app(), host=host, port=port, access_log=None)
+
+
+if __name__ == "__main__":
+    main()
