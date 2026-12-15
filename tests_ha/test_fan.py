@@ -8,7 +8,7 @@ import time
 import pytest
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from openix_harness import FakePurifier, wait_for
 
@@ -58,29 +58,37 @@ async def test_overlapping_set_percentage_calls_publish_once_and_last_request_wi
     assert seen[0].attributes["preset_mode"] is None
 
 
-async def test_presets_are_auto_and_sleep_and_sleep_has_no_percentage(
+async def test_auto_is_the_only_preset_and_sleep_is_not_one(
     hass: HomeAssistant, online, entities
 ) -> None:
-    await online(A02="1", A03="02", A04="03")
+    purifier: FakePurifier = await online(A02="1", A03="02", A04="03")
     fan_id = entities.id("fan", "fan")
     state = hass.states.get(fan_id)
-    assert state.attributes["preset_modes"] == ["auto", "sleep"]
+    assert state.attributes["preset_modes"] == ["auto"]
     assert state.attributes["percentage_step"] == 25
     assert state.attributes["percentage"] == 75
     assert state.attributes["preset_mode"] is None
-
-    await _call(hass, "set_preset_mode", fan_id, preset_mode="sleep")
-    await hass.async_block_till_done()
-    state = hass.states.get(fan_id)
-    assert state.state == "on"
-    assert state.attributes["preset_mode"] == "sleep"
-    assert state.attributes["percentage"] is None
 
     await _call(hass, "set_preset_mode", fan_id, preset_mode="auto")
     await hass.async_block_till_done()
     state = hass.states.get(fan_id)
     assert state.state == "on"
     assert state.attributes["preset_mode"] == "auto"
+
+    purifier.received.clear()
+    with pytest.raises(ServiceValidationError):
+        await _call(hass, "set_preset_mode", fan_id, preset_mode="sleep")
+    assert purifier.received == []
+
+    # In Sleep the fan shows no preset and no percentage, but still reports the speed
+    await purifier.report(A03="02", A04="06", A07="0")
+    await wait_for(lambda: hass.states.get(fan_id).attributes.get("fan_speed") == "sleep")
+    await hass.async_block_till_done()
+    state = hass.states.get(fan_id)
+    assert state.state == "on"
+    assert state.attributes["preset_mode"] is None
+    assert state.attributes["percentage"] is None
+    assert state.attributes["fan_speed"] == "sleep"
 
 
 async def test_command_the_purifier_ignores_raises_and_the_next_one_still_works(
@@ -125,6 +133,7 @@ async def test_command_while_disconnected_fails_at_once_and_so_does_one_in_fligh
         lambda: hass.states.get(entities.id("binary_sensor", "connected")).state == "off"
     )
     started = time.monotonic()
-    with pytest.raises(HomeAssistantError, match="offline"):
+    with pytest.raises(HomeAssistantError) as offline:
         await _call(hass, "turn_on", fan_id)
+    assert offline.value.translation_key == "device_offline"
     assert time.monotonic() - started < 1.0

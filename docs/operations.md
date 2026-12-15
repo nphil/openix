@@ -32,8 +32,8 @@ Stock Winix C545 firmware requires an **Amazon Root CA 1** RSA-2048 server certi
 3. **Offline-first startup:** If Home Assistant boots during an internet outage while the active certificate is still valid, Openix starts the local broker immediately without waiting for internet and retries renewal in the background every **15 minutes** until internet returns.
 
 ### Manual Renewal & Switching Modes
-- **Force renewal now:** Go to **Settings → Devices & Services → Openix → Configure → Hub Ports & Certificate Status**, check **Renew broker certificate now**, and submit — or call the `openix.renew_certificate` service.
-- **Switch domain / certificate mode:** Go to **Configure → Change Domain / Certificate Mode**. Note: changing the broker hostname requires re-pairing purifiers so they connect to the new hostname.
+- **Force renewal now:** Go to **Settings → Devices & Services → Openix → Configure → Pairing Port & Certificate Status**, check **Renew broker certificate now**, and submit — or call the `openix.renew_certificate` action.
+- **Switch domain / certificate mode or the MQTT port:** open the **⋮** menu of the Openix entry and choose **Reconfigure**. Changing the broker hostname or the MQTT port requires re-pairing purifiers, because each purifier stores both.
 
 ---
 
@@ -74,7 +74,7 @@ If you self-host your own zero-AWS relay (default public relay: `https://openix.
 | Symptom | Cause & Fix |
 | :--- | :--- |
 | **DNS check fails in setup wizard** | Ensure your router / Pi-hole / AdGuard Home has an IPv4 A record `<broker-host> → <HA LAN IP>`. Openix queries your LAN gateway directly to bypass `hassio_dns`'s negative cache. If DNS is only set on an IoT VLAN, check the **split/VLAN DNS** box in the wizard. |
-| **Port busy during setup (`8894` or `443`)** | Openix auto-picks a free MQTT port starting at `8894` (avoiding Mosquitto `8883`/`8884`). If port `443` is occupied by another HA add-on during pairing, stop it briefly or change the pairing port under **Hub Ports & Certificate Status**. |
+| **Port busy during setup (`8894` or `443`)** | Openix auto-picks a free MQTT port starting at `8894` (avoiding Mosquitto `8883`/`8884`). If port `443` is occupied by another HA add-on during pairing, stop it briefly or change the pairing port under **Configure → Pairing Port & Certificate Status**. |
 | **Purifier Wi-Fi light keeps blinking after pairing** | Confirm your phone/laptop rejoined home Wi-Fi, the pairing window is still open (`Configure → Pair a New Winix C545 Purifier`), your router DNS resolves `<broker-host>` to HA from the purifier's Wi-Fi/VLAN, and firewall rules allow the purifier's VLAN to reach HA on `:443` (pairing) and `:8894` (MQTT). |
 | **Check Filter red light won't clear from HA** | Confirmed read-only on stock C545 firmware (`A211` writes to `A21` are ignored). Press and hold the physical **Filter Reset** pinhole on the purifier for **5 seconds**; Home Assistant immediately receives `A21="0"` and updates filter life to `100%`. |
 | **"The purifier did not confirm the change"** | The purifier received the command but sent no report within 4.5 s. Try again; if it repeats, check the purifier's Wi-Fi signal and the **Connected** sensor. |
@@ -91,7 +91,7 @@ If you self-host your own zero-AWS relay (default public relay: `https://openix.
 
 ## 6. Apple Home (HomeKit)
 
-The purifiers are exposed through Home Assistant's HomeKit Bridge as **air purifier** accessories with a YAML-configured bridge (`type: air_purifier` plus the two filter links; example in the [README](../README.md#apple-home-homekit)). The fan entity is shaped for it: presets are only `auto` and `sleep`, fixed speeds are the percentage (25 / 50 / 75 / 100 %, `percentage_step` 25), and Sleep reports no percentage. HomeKit therefore shows power, Auto / Manual, a four-stop speed slider and a Sleep switch, and filter life from the linked entities. Air quality is not exposed (HomeKit Bridge needs a PM2.5 value; the C545 has an odor sensor).
+The purifiers are exposed through Home Assistant's HomeKit Bridge as **air purifier** accessories with a YAML-configured bridge (`type: air_purifier` plus the two filter links; example in the [README](../README.md#apple-home-homekit)). The fan entity is shaped for it: its only preset is `auto`, fixed speeds are the percentage (25 / 50 / 75 / 100 %, `percentage_step` 25), and Sleep is a separate **Sleep mode** switch entity (HomeKit Bridge turns every other preset into a switch inside the accessory, which is why Sleep is not a preset). HomeKit therefore shows power, Auto / Manual, a four-stop speed slider and filter life from the linked entities, and nothing else unless you add more entities to the bridge. Air quality is not exposed (HomeKit Bridge needs a PM2.5 value; the C545 has an odor sensor).
 
 ---
 

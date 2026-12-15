@@ -17,6 +17,7 @@ for mod_name in (
     "homeassistant.exceptions",
     "homeassistant.helpers",
     "homeassistant.helpers.device_registry",
+    "homeassistant.helpers.issue_registry",
     "homeassistant.helpers.aiohttp_client",
     "homeassistant.helpers.dispatcher",
     "homeassistant.helpers.storage",

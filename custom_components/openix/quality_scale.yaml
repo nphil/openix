@@ -1,0 +1,112 @@
+# Reference checklist against Home Assistant's Integration Quality Scale
+# (https://developers.home-assistant.io/docs/core/integration-quality-scale/).
+# The scale itself is only awarded to integrations inside Home Assistant core. Openix is a
+# custom integration and uses the rules as its quality bar: every rule up to Platinum is
+# either done or exempt with the reason given here. Keep this file true.
+rules:
+  # Bronze
+  action-setup:
+    status: done
+    comment: The four actions are registered in async_setup and resolve the loaded entry.
+  appropriate-polling:
+    status: exempt
+    comment: Nothing is polled; purifiers push reports over a persistent local connection.
+  brands:
+    status: done
+    comment: Brand assets ship in the integration's brand/ folder.
+  common-modules:
+    status: done
+    comment: Base entity in entity.py. No coordinator, because data is pushed per purifier.
+  config-flow: done
+  config-flow-test-coverage: done
+  dependency-transparency:
+    status: exempt
+    comment: No third-party requirements; the broker, ACME client and codec are in this repository.
+  docs-actions: done
+  docs-conditions:
+    status: exempt
+    comment: The integration provides no conditions.
+  docs-high-level-description: done
+  docs-installation-instructions: done
+  docs-removal-instructions: done
+  docs-triggers:
+    status: exempt
+    comment: The integration provides no triggers.
+  entity-event-setup: done
+  entity-unique-id: done
+  has-entity-name: done
+  runtime-data: done
+  test-before-configure:
+    status: done
+    comment: Setup and reconfigure obtain and validate the certificate and check both ports before saving.
+  test-before-setup: done
+  unique-config-entry:
+    status: done
+    comment: single_config_entry; one hub serves every purifier.
+
+  # Silver
+  action-exceptions: done
+  config-entry-unloading: done
+  docs-configuration-parameters: done
+  docs-installation-parameters: done
+  entity-unavailable:
+    status: done
+    comment: >-
+      Entities become unavailable when a purifier stays away longer than the 90 s reconnect
+      grace; the Connected sensor follows the socket immediately.
+  integration-owner: done
+  log-when-unavailable: done
+  parallel-updates: done
+  reauthentication-flow:
+    status: exempt
+    comment: >-
+      There is no account or credential that can expire or be revoked. Purifiers authenticate
+      with certificates issued by the hub's own CA; a manually supplied broker certificate is
+      replaced through the reconfigure flow and flagged by a repair issue before it expires.
+  test-coverage: done
+
+  # Gold
+  devices: done
+  diagnostics: done
+  discovery:
+    status: exempt
+    comment: >-
+      A purifier cannot be found on the network: it only talks to this hub after it has been
+      given the hub's address over its setup Wi-Fi, which is what the pairing wizard does.
+  discovery-update-info:
+    status: exempt
+    comment: Purifiers connect inbound to the hub, so their addresses are never stored or needed.
+  docs-data-update: done
+  docs-examples: done
+  docs-known-limitations: done
+  docs-supported-devices: done
+  docs-supported-functions: done
+  docs-troubleshooting: done
+  docs-use-cases: done
+  dynamic-devices:
+    status: done
+    comment: A purifier that pairs or reconnects gets its device and entities without a reload.
+  entity-category: done
+  entity-device-class: done
+  entity-disabled-by-default:
+    status: done
+    comment: The two firmware sensors are disabled by default (the device page shows the firmware).
+  entity-translations: done
+  exception-translations: done
+  icon-translations: done
+  reconfiguration-flow: done
+  repair-issues: done
+  stale-devices:
+    status: done
+    comment: A purifier that is no longer connected can be deleted from the device page.
+
+  # Platinum
+  async-dependency:
+    status: done
+    comment: No external library; all network and TLS work is asyncio, file and key work runs off the loop.
+  inject-websession:
+    status: done
+    comment: Certificate requests use Home Assistant's shared aiohttp session.
+  strict-typing:
+    status: done
+    comment: mypy.ini at the repository root holds core's strict settings; the check is clean.

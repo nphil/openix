@@ -50,6 +50,12 @@ STATE_SAVE_DELAY_S = 10
 STATE_STORAGE_KEY = f"{DOMAIN}.device_states"
 STATE_STORAGE_VERSION = 1
 
+# Repair issues: raised only for problems that persist, never for ones that fix themselves
+ISSUE_CERT_EXPIRING_DAYS = 7  # automatic modes, and only while renewal keeps failing
+ISSUE_MANUAL_CERT_EXPIRING_DAYS = 14  # manual mode cannot renew itself
+ISSUE_RENEWAL_FAILURES = 2  # consecutive failed renewals that count as "keeps failing"
+ISSUE_BROKER_DOWN_AFTER_S = 120.0  # the local broker stays down this long before an issue
+
 # Winix C545 protocol constants
 C545_DEFAULT_RATED_HOURS = 6480
 C545_TLS_CIPHERS = "AES128-SHA256:AES256-SHA256"
@@ -69,11 +75,11 @@ ATTR_MCU_VER = "V02"
 
 MODE_AUTO = "auto"
 MODE_MANUAL = "manual"
-# Fixed speeds are the fan percentage (Low/Medium/High/Turbo = 25/50/75/100 %), so only
-# the two real modes are presets. HomeKit maps "auto" to its Auto/Manual target state.
+# Fixed speeds are the fan percentage (Low/Medium/High/Turbo = 25/50/75/100 %). Auto is the
+# only preset: HomeKit maps "auto" to its Auto/Manual target state, and would turn any other
+# preset into a separate switch in Apple Home. Sleep is its own switch entity instead.
 PRESET_AUTO = "auto"
-PRESET_SLEEP = "sleep"
-PRESET_MODES = [PRESET_AUTO, PRESET_SLEEP]
+PRESET_MODES = [PRESET_AUTO]
 
 FAN_LOW = "low"
 FAN_MEDIUM = "medium"

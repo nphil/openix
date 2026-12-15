@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
 from custom_components.openix import async_remove_config_entry_device
-from custom_components.openix.const import DOMAIN
+from custom_components.openix.runtime import get_loaded_hub
 
 from conftest import async_setup_openix
 from openix_harness import DEVICE_ID, FakePurifier, wait_for
@@ -217,4 +217,4 @@ async def test_unloading_with_a_connected_purifier_is_quick_and_leaves_nothing_b
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", ports[0])
     # (The Home Assistant test plugin fails the test on any lingering task or timer.)
-    assert DOMAIN not in hass.data or "active_hub" not in hass.data[DOMAIN]
+    assert get_loaded_hub(hass) is None

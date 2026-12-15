@@ -292,7 +292,11 @@ class PurifierState:
             has_status=bool(data.get("has_status", False)),
             power=bool(data.get("power", False)),
             mode=mode if mode in (MODE_AUTO, MODE_MANUAL) else MODE_AUTO,
-            fan_speed=fan_speed if fan_speed in CODE_TO_FAN_SPEED.values() else FAN_OFF,
+            fan_speed=(
+                fan_speed
+                if isinstance(fan_speed, str) and fan_speed in CODE_TO_FAN_SPEED.values()
+                else FAN_OFF
+            ),
             plasmawave=bool(data.get("plasmawave", False)),
             air_quality=aqi if aqi in AQI_CODE_TO_LEVEL.values() else None,
             air_quality_raw=_parse_int(data.get("air_quality_raw")),
@@ -302,8 +306,16 @@ class PurifierState:
             wifi_version=str(data["wifi_version"]) if data.get("wifi_version") else None,
             mcu_version=str(data["mcu_version"]) if data.get("mcu_version") else None,
             indicator_code=str(data["indicator_code"]) if data.get("indicator_code") else None,
-            last_reported=float(data.get("last_reported", 0.0) or 0.0),
+            last_reported=_parse_float(data.get("last_reported")),
         )
+
+
+def _parse_float(val: Any) -> float:
+    """A saved timestamp, or 0.0 when the stored value is missing or corrupt."""
+    try:
+        return float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _parse_int(val: Any) -> int | None:

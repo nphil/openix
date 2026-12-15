@@ -33,8 +33,14 @@ from custom_components.openix.certs import (  # noqa: E402
     OpenixCertStore,
 )
 from custom_components.openix.const import (  # noqa: E402
+    CERT_MODE_RELAY,
+    CONF_ACME_DIRECTORY,
     CONF_AUTH_PORT,
+    CONF_BROKER_HOST,
+    CONF_CERT_MODE,
     CONF_MQTT_PORT,
+    CONF_RELAY_URL,
+    DEFAULT_RELAY_URL,
     DOMAIN,
 )
 from custom_components.openix.hub import OpenixHub  # noqa: E402
@@ -217,3 +223,47 @@ def _no_integration_misuse_warnings(caplog: pytest.LogCaptureFixture) -> Iterato
         if record.name == "homeassistant.helpers.frame" and "openix" in record.getMessage()
     ]
     assert not misuse, misuse
+
+
+@pytest.fixture
+def authority(pki: Pki, monkeypatch: pytest.MonkeyPatch):
+    """No-network stand-in for the certificate relay, AWS ACME and the manual-cert check."""
+    from custom_components.openix import certs
+    from openix_harness import FakeCertAuthority
+
+    fake = FakeCertAuthority(pki)
+    monkeypatch.setattr(certs, "request_relay_certificate", fake.request_relay_certificate)
+    monkeypatch.setattr(certs, "AwsAcmeClient", fake.acme_client_class)
+    monkeypatch.setattr(certs, "validate_c545_chain", fake.validate_c545_chain)
+    return fake
+
+
+@pytest.fixture
+def dns(monkeypatch: pytest.MonkeyPatch):
+    """Scripted DNS-check answers; when HA reports no address the fallback guess is 192.168.1.60."""
+    from custom_components.openix import config_flow
+    from openix_harness import FakeDns
+
+    fake = FakeDns()
+    monkeypatch.setattr(config_flow, "async_check_dns", fake.check)
+    monkeypatch.setattr(config_flow, "detect_local_ipv4", lambda: "192.168.1.60")
+    return fake
+
+
+@pytest.fixture
+async def installation(hass: HomeAssistant, ports, authority) -> tuple[MockConfigEntry, OpenixHub]:
+    """A running installation as this setup wizard creates it (ports in options)."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Openix (localhost)",
+        unique_id=DOMAIN,
+        data={
+            CONF_CERT_MODE: CERT_MODE_RELAY,
+            CONF_BROKER_HOST: "localhost",
+            CONF_RELAY_URL: DEFAULT_RELAY_URL,
+            CONF_ACME_DIRECTORY: "",
+        },
+        options={CONF_MQTT_PORT: ports[0], CONF_AUTH_PORT: ports[1]},
+    )
+    entry.add_to_hass(hass)
+    return entry, await async_setup_openix(hass, entry)

@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.percentage import (
@@ -19,15 +18,17 @@ from .const import (
     ORDERED_NAMED_FAN_SPEEDS,
     PRESET_AUTO,
     PRESET_MODES,
-    PRESET_SLEEP,
 )
 from .entity import OpenixEntity, register_platform_devices
 from .hub import OpenixHub
+from .runtime import OpenixConfigEntry
+
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: OpenixConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Openix fan entities."""
@@ -82,8 +83,8 @@ class OpenixPurifierFan(OpenixEntity, FanEntity):
         dev = self.hub.devices.get(self.device_id)
         if not dev or not dev.has_status or not dev.state.power:
             return None
-        if dev.state.fan_speed == FAN_SLEEP:
-            return PRESET_SLEEP
+        # In Auto the purifier drops to its sleep speed by itself while the room is dark.
+        # That is still Auto: only Sleep chosen by hand (Manual mode) is the Sleep switch.
         if dev.state.mode == MODE_AUTO:
             return PRESET_AUTO
         return None
@@ -127,7 +128,5 @@ class OpenixPurifierFan(OpenixEntity, FanEntity):
         await self.hub.async_set_fan_speed(self.device_id, named_speed)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        if preset_mode == PRESET_SLEEP:
-            await self.hub.async_set_fan_speed(self.device_id, FAN_SLEEP)
-        else:
-            await self.hub.async_set_auto(self.device_id)
+        # Auto is the only preset (Home Assistant rejects any other)
+        await self.hub.async_set_auto(self.device_id)

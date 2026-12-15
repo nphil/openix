@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -19,6 +18,7 @@ from .const import (
 )
 from .hub import OpenixHub
 from .mqtt_server import OpenixDevice
+from .runtime import OpenixConfigEntry
 
 
 class OpenixEntity(Entity):
@@ -76,12 +76,12 @@ class OpenixEntity(Entity):
 
 def register_platform_devices(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: OpenixConfigEntry,
     async_add_entities: AddEntitiesCallback,
     factory: Callable[[OpenixHub, str], list[Entity]],
 ) -> None:
     """Register entities for existing and future connected purifiers."""
-    hub: OpenixHub = entry.runtime_data
+    hub = entry.runtime_data
     added: set[str] = set()
 
     @callback

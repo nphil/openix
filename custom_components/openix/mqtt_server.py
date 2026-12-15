@@ -71,7 +71,15 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class OpenixCommandError(Exception):
-    """A purifier command could not be delivered or was not confirmed by the purifier."""
+    """A purifier command could not be delivered or was not confirmed by the purifier.
+
+    `reason` is machine readable (`offline`, `not_confirmed` or `unknown_device`) so the
+    Home Assistant layer can show a translated message; `str(err)` stays plain English.
+    """
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass
@@ -357,6 +365,8 @@ class OpenixMqttServer:
         bound_device: OpenixDevice | None = None
         control_topic: str | None = None
         idle_timeout = DEFAULT_CLIENT_IDLE_TIMEOUT_S
+        reason = ""
+        pid: int | None
 
         try:
             # First packet must be CONNECT
@@ -451,32 +461,48 @@ class OpenixMqttServer:
                     continue
 
         except asyncio.TimeoutError:
-            _LOGGER.info(
-                "Purifier %s (%s) timed out after %.0fs idle",
+            reason = f"timed out after {idle_timeout:.0f}s idle"
+            # A purifier that was bound gets one info line when it drops (below); only
+            # sessions that never bound to a purifier are worth their own line here.
+            _LOGGER.log(
+                logging.DEBUG if bound_device else logging.INFO,
+                "Purifier %s (%s) %s",
                 bound_device.device_id if bound_device else "unknown",
                 peer_ip,
-                idle_timeout,
+                reason,
             )
         except asyncio.CancelledError:
             raise
         except (asyncio.IncompleteReadError, ssl.SSLError, ValueError, OSError) as err:
-            _LOGGER.info(
+            reason = str(err) or type(err).__name__
+            _LOGGER.log(
+                logging.DEBUG if bound_device else logging.INFO,
                 "Purifier %s (%s) disconnected: %s",
                 bound_device.device_id if bound_device else "unknown",
                 peer_ip,
                 err,
             )
         except Exception:  # noqa: BLE001
+            reason = "unexpected error"
             _LOGGER.exception("Unexpected error in Openix purifier session from %s", peer_ip)
         finally:
-            if bound_device is not None and bound_device.writer is writer:
+            # Normally the purifier bound in this session. After an error while binding, the
+            # purifier that already holds this socket: it must not stay "connected" on a dead link.
+            lost = bound_device or next(
+                (dev for dev in self.devices.values() if dev.writer is writer), None
+            )
+            if lost is not None and lost.writer is writer:
                 # Publish the loss before the (bounded) TLS close so entities never lag behind
-                bound_device.writer = None
-                bound_device.connected = False
-                bound_device.link_lost_at = time.monotonic()
-                self._fail_pending(bound_device)
-                _LOGGER.info("Winix C545 %s disconnected", bound_device.device_id)
-                self._notify(bound_device)
+                lost.writer = None
+                lost.connected = False
+                lost.link_lost_at = time.monotonic()
+                self._fail_pending(lost)
+                _LOGGER.info(
+                    "Winix C545 %s disconnected%s",
+                    lost.device_id,
+                    f" ({reason})" if reason else "",
+                )
+                self._notify(lost)
             await self._close_writer(writer)
 
     def _bind_device(
@@ -729,7 +755,9 @@ class OpenixMqttServer:
         """Run one operation at a time per purifier and publish its result once."""
         dev = self.devices.get(device_id)
         if dev is None:
-            raise OpenixCommandError("This purifier is not known to Openix")
+            raise OpenixCommandError(
+                "unknown_device", "This purifier is not known to Openix"
+            )
         # Held from the moment the operation is queued, so back-to-back operations
         # (e.g. a dragged HomeKit slider) also publish only their final state.
         dev.hold_count += 1
@@ -748,10 +776,12 @@ class OpenixMqttServer:
             confirmed = await self.async_send_command(
                 dev.device_id, attr_key, attr_value, timeout_s=self.command_timeout_s
             )
-        except ConnectionError as err:
-            raise OpenixCommandError("The purifier is offline") from err
+        except OSError as err:  # includes ConnectionError and TLS errors while sending
+            raise OpenixCommandError("offline", "The purifier is offline") from err
         if not confirmed:
-            raise OpenixCommandError("The purifier did not confirm the change")
+            raise OpenixCommandError(
+                "not_confirmed", "The purifier did not confirm the change"
+            )
 
     async def _ensure_on(self, dev: OpenixDevice) -> None:
         if not (dev.state.has_status and dev.state.power):
@@ -789,8 +819,9 @@ class OpenixMqttServer:
         """Bring a purifier back to the mode, speed and PlasmaWave it had before an outage."""
         async with self._operation(device_id) as dev:
             await self._step(dev, ATTR_POWER, "1")
-            if snapshot.fan_speed == FAN_SLEEP:
-                # Sleep sets Manual + PlasmaWave off by itself
+            if snapshot.fan_speed == FAN_SLEEP and snapshot.mode != MODE_AUTO:
+                # Sleep sets Manual + PlasmaWave off by itself. (Auto at sleep speed in a
+                # dark room is restored as Auto below.)
                 await self._step(dev, ATTR_FAN, FAN_SPEED_TO_CODE[FAN_SLEEP])
                 return
             if snapshot.mode == MODE_AUTO:

@@ -671,7 +671,10 @@ def _view_request(hub):
     from aiohttp.test_utils import make_mocked_request
 
     app = web.Application()
-    app["hass"] = SimpleNamespace(data={"openix": {"active_hub": hub}})
+    loaded = [SimpleNamespace(runtime_data=hub)] if hub is not None else []
+    app["hass"] = SimpleNamespace(
+        config_entries=SimpleNamespace(async_loaded_entries=lambda _domain: loaded)
+    )
     return make_mocked_request("GET", "/openix/pair", headers={"Host": "ha.local:8123"}, app=app)
 
 

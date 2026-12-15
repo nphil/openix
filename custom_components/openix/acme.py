@@ -66,11 +66,12 @@ def dump_private_key_pem(key: Any, *, pkcs1: bool = False) -> str:
         if pkcs1
         else serialization.PrivateFormat.PKCS8
     )
-    return key.private_bytes(
+    pem: str = key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=fmt,
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("ascii")
+    return pem
 
 
 def load_private_key_pem(pem: str) -> Any:
@@ -360,9 +361,9 @@ def _key_jwk(key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey) -> tuple[dict[
             },
             alg,
         )
-    nums = key.public_key().public_numbers()
-    e_bytes = nums.e.to_bytes((nums.e.bit_length() + 7) // 8, "big")
-    n_bytes = nums.n.to_bytes((nums.n.bit_length() + 7) // 8, "big")
+    rsa_nums = key.public_key().public_numbers()
+    e_bytes = rsa_nums.e.to_bytes((rsa_nums.e.bit_length() + 7) // 8, "big")
+    n_bytes = rsa_nums.n.to_bytes((rsa_nums.n.bit_length() + 7) // 8, "big")
     return ({"e": b64u(e_bytes), "kty": "RSA", "n": b64u(n_bytes)}, "RS256")
 
 
@@ -376,6 +377,7 @@ def _sign_jws(
     signing_input = f"{prot_b64}.{pay_b64}".encode("ascii")
 
     if isinstance(key, ec.EllipticCurvePrivateKey):
+        hash_alg: hashes.HashAlgorithm
         if isinstance(key.curve, ec.SECP256R1):
             hash_alg, size = hashes.SHA256(), 32
         else:
@@ -462,10 +464,10 @@ class AwsAcmeClient:
         directory = await self._get_directory()
         try:
             async with self._session.head(directory["newNonce"], timeout=self._timeout) as resp:
-                nonce = resp.headers.get("Replay-Nonce")
-                if not nonce:
+                fresh = resp.headers.get("Replay-Nonce")
+                if not fresh:
                     raise CertProvisionError("ACME server did not return Replay-Nonce", error_code="acme_error")
-                return nonce
+                return fresh
         except CertProvisionError:
             raise
         except Exception as err:  # noqa: BLE001
