@@ -1,0 +1,704 @@
+"""End-to-end tests for the generated pairing helpers (`pair.py` / `pair.ps1`).
+
+Each generated script is run as a real subprocess against a loopback fake of the
+purifier's GEN2 SoftAP service (AES-128-ECB, DP0100-DP0400) so framing, key
+derivation and hostile Wi-Fi names/passwords are verified byte for byte.
+"""
+
+from __future__ import annotations
+
+import ast
+import html
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "custom_components"))
+
+from openix.provisioning import (  # noqa: E402
+    OpenixPairPageView,
+    OpenixPairStatusView,
+    pair_commands,
+    render_pair_ps1,
+    render_pair_script,
+)
+
+MAC = "84:72:07:aa:bb:cc"
+HOME_BSSID = bytes.fromhex("a1b2c3d4e5f6")
+BROKER = "u-abc123def456.ox.15ch.uk"
+AUTH = "https://u-abc123def456.ox.15ch.uk/auth"
+PORT = 8894
+
+# SSIDs / passwords that break naive quoting in Python, PowerShell or shells.
+HOSTILE = [
+    ("Home WiFi", "plain pass"),
+    ("O'Brien's \"Net\"", "p'a\"ss\\w$ord`x"),
+    ("Café 日本語 📶", "pässwörd-日本語"),
+    ("$(whoami);`id`", "$HOME;rm -rf /;`id`'\"\\"),
+]
+
+
+def _aes(key: bytes, data: bytes, encrypt: bool) -> bytes:
+    c = Cipher(algorithms.AES(key), modes.ECB())
+    if encrypt:
+        p = padding.PKCS7(128).padder()
+        e = c.encryptor()
+        return e.update(p.update(data) + p.finalize()) + e.finalize()
+    d = c.decryptor()
+    u = padding.PKCS7(128).unpadder()
+    return u.update(d.update(data) + d.finalize()) + u.finalize()
+
+
+def _skey(r: bytes, mac_ascii: bytes) -> bytes:
+    m = mac_ascii
+    return bytes([r[0], m[0], m[2], m[4], r[1], m[6], m[8], m[10], r[2], m[1], m[3], m[5], r[3], m[7], m[9], m[11]])
+
+
+def _recv(conn: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError
+        buf += chunk
+    return buf
+
+
+class FakePurifier:
+    """Loopback GEN2 SoftAP server (mirrors the stock app's dataLength quirk)."""
+
+    def __init__(
+        self, mac_case: str = "lower", ssids: list[tuple[str, bytes]] | None = None, delay: float = 0.0
+    ) -> None:
+        self.mac_ascii = MAC.replace(":", "")
+        self.mac_ascii = (self.mac_ascii.lower() if mac_case == "lower" else self.mac_ascii.upper()).encode()
+        self.ssids = ssids if ssids is not None else []
+        self.received: dict = {}
+        self.error: Exception | None = None
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.delay = delay  # > 0: the port is bound but refuses connections until the delay is over
+        if not delay:
+            self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _send(self, conn: socket.socket, hi: int, lo: int, plain: bytes, rkey: bytes) -> None:
+        enc = _aes(_skey(rkey, self.mac_ascii), plain, True)
+        hdr = b"GEN2" + bytes([hi, lo]) + b"\x00" * 10
+        conn.sendall(struct.pack("<I", len(hdr) + len(enc)) + hdr + enc)
+
+    def _run(self) -> None:
+        try:
+            if self.delay:
+                time.sleep(self.delay)
+                self.srv.listen(1)
+            conn, _ = self.srv.accept()
+            conn.settimeout(10)
+            rkey = b""
+            while True:
+                try:
+                    (dlen,) = struct.unpack("<I", _recv(conn, 4))
+                except EOFError:
+                    return
+                hdr = _recv(conn, 16)
+                assert hdr[:4] == b"GEN2" and hdr[6:] == b"\x00" * 10
+                dp = hdr[4:6]
+                if dp == b"\x00\x01":
+                    body = _recv(conn, dlen - 16)
+                    assert body[0] == 1 and len(body) == 5
+                    rkey = body[1:]
+                    plain = (
+                        b"WINIX-AB".ljust(16, b"\0") + b"C545".ljust(32, b"\0") + b"\x00"
+                        + b"1.3.0".ljust(16, b"\0") + b"7596".ljust(16, b"\0")
+                    )
+                    self._send(conn, 1, 1, plain, rkey)
+                elif dp == b"\x00\x02":
+                    body = _recv(conn, ((dlen - 16) // 16 + 1) * 16)
+                    p = _aes(_skey(rkey, self.mac_ascii), body, False)
+                    (cnt,) = struct.unpack_from("<H", p, 0)
+                    off, uris = 2, []
+                    for _ in range(cnt):
+                        (ln,) = struct.unpack_from("<H", p, off)
+                        uris.append(p[off + 2 : off + 2 + ln].decode())
+                        off += 2 + ln
+                    (port,) = struct.unpack_from("<H", p, off)
+                    self.received["dp0200"] = {"uris": uris, "port": port, "region": p[off + 2], "end": off + 3 == len(p)}
+                    self._send(conn, 1, 2, b"\x00", rkey)
+                elif dp == b"\x00\x03":
+                    assert dlen == 16
+                    out = struct.pack("<H", len(self.ssids))
+                    for i, (ssid, bssid) in enumerate(self.ssids):
+                        sb = ssid.encode()
+                        out += struct.pack("<HH", i, len(sb)) + sb + bssid + struct.pack("<hHB", -40 - i, 6, 3)
+                    self._send(conn, 1, 3, out + b"\x00", rkey)
+                elif dp == b"\x00\x04":
+                    body = _recv(conn, ((dlen - 16) // 16 + 1) * 16)
+                    p = _aes(_skey(rkey, self.mac_ascii), body, False)
+                    (sl,) = struct.unpack_from("<H", p, 0)
+                    ssid = p[2 : 2 + sl].decode()
+                    (pl,) = struct.unpack_from("<H", p, 2 + sl)
+                    pw = p[4 + sl : 4 + sl + pl].decode()
+                    bssid = p[4 + sl + pl :]
+                    self.received["dp0400"] = {"ssid": ssid, "password": pw, "bssid": bssid}
+                    self._send(conn, 1, 4, b"\x00", rkey)
+                else:
+                    raise AssertionError(f"unexpected dp {dp!r}")
+        except Exception as err:  # noqa: BLE001
+            self.error = err
+
+    def close(self) -> None:
+        self.srv.close()
+
+
+def _pwsh() -> str | None:
+    found = shutil.which("pwsh")
+    if found:
+        return found
+    cand = os.environ.get("OPENIX_TEST_PWSH")
+    return cand if cand and Path(cand).exists() else None
+
+
+class FakeHomeAssistant:
+    """Serves /openix/pair/status with a scripted list of `newly_paired_count` values."""
+
+    def __init__(self, counts: list[int], active: bool = True) -> None:
+        self.counts = list(counts)
+        self.requests = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                idx = min(outer.requests, len(outer.counts) - 1)
+                outer.requests += 1
+                body = json.dumps(
+                    {"active": active, "remaining_s": 500, "newly_paired_count": outer.counts[idx], "events": []}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/openix/pair/status"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+# Tests never depend on the host's Wi-Fi or on a hotspot appearing: no waiting, no detection.
+_PY_QUIET = ("--no-wait", "--home-ssid", "")
+_PS_QUIET = ("-NoWait", "-HomeSsid", "")
+
+
+def _run_py(
+    tmp_path: Path, srv: FakePurifier, *extra: str, stdin: str = "", encoding: str = "utf-8", quiet: bool = True
+) -> subprocess.CompletedProcess[str]:
+    script = tmp_path / "openix_pair.py"
+    script.write_text(render_pair_script(broker_host=BROKER, auth_url=AUTH, mqtt_port=PORT), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, str(script), "--host", "127.0.0.1", "--port", str(srv.port),
+         *(_PY_QUIET if quiet else ()), *extra],
+        input=stdin, capture_output=True, text=True, timeout=60, encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": encoding},
+    )
+
+
+def _run_ps1(
+    tmp_path: Path, srv: FakePurifier, *extra: str, stdin: str | None = None, quiet: bool = True
+) -> subprocess.CompletedProcess[str]:
+    script = tmp_path / "openix_pair.ps1"
+    script.write_text(render_pair_ps1(broker_host=BROKER, auth_url=AUTH, mqtt_port=PORT), encoding="utf-8")
+    env = {**os.environ, "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1"}
+    return subprocess.run(
+        [_pwsh(), "-NoProfile", *(["-NonInteractive"] if stdin is None else []), "-File", str(script),
+         "-SoftApHost", "127.0.0.1", "-SoftApPort", str(srv.port), *(_PS_QUIET if quiet else ()), *extra],
+        input=stdin, capture_output=True, text=True, timeout=90, encoding="utf-8", env=env,
+    )
+
+
+@pytest.mark.parametrize("ssid,password", HOSTILE)
+@pytest.mark.parametrize("mac_case", ["lower", "upper"])
+def test_pair_py_sends_exact_credentials(tmp_path: Path, ssid: str, password: str, mac_case: str) -> None:
+    srv = FakePurifier(mac_case, [("Neighbour", b"\x01" * 6), (ssid, HOME_BSSID)])
+    try:
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--ssid", ssid, "--password", password)
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert srv.error is None
+    assert srv.received["dp0200"] == {"uris": [
+        "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem", "", AUTH, BROKER,
+    ], "port": PORT, "region": 1, "end": True}
+    assert srv.received["dp0400"] == {"ssid": ssid, "password": password, "bssid": HOME_BSSID}
+
+
+def test_pair_py_interactive_pick_uses_the_chosen_network(tmp_path: Path) -> None:
+    # Menu is sorted strongest first: 1) First (-40 dBm), 2) Second (-41 dBm).
+    srv = FakePurifier("lower", [("First", b"\x01" * 6), ("Second", HOME_BSSID)])
+    try:
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--password", "pw", stdin="2\n")
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert srv.received["dp0400"] == {"ssid": "Second", "password": "pw", "bssid": HOME_BSSID}
+
+
+def test_pair_py_hidden_network_via_menu_and_legacy_console(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [("Caf\u00e9 \u65e5\u672c", b"\x01" * 6)])
+    try:
+        # ASCII-only console (old Windows code pages) must not crash on odd SSIDs; 0 = not listed.
+        res = _run_py(
+            tmp_path, srv, "--mac", MAC, "--password", "pw",
+            stdin="0\nHidden Net\nnot-a-mac\na1:b2:c3:d4:e5:f6\n", encoding="ascii",
+        )
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert srv.received["dp0400"] == {"ssid": "Hidden Net", "password": "pw", "bssid": HOME_BSSID}
+
+
+def test_pair_py_unknown_ssid_is_a_clean_error_not_a_traceback(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [("Other", b"\x01" * 6)])
+    try:
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--ssid", "Missing", "--password", "x")
+    finally:
+        srv.close()
+    assert res.returncode == 1
+    assert "Traceback" not in res.stderr
+    assert "Missing" in res.stdout and "5 GHz" in res.stdout
+
+
+def test_pair_py_hidden_network_with_explicit_bssid(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [("Other", b"\x01" * 6)])
+    try:
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--ssid", "Hidden Net", "--bssid", "a1:b2:c3:d4:e5:f6", "--password", "x")
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert srv.received["dp0400"] == {"ssid": "Hidden Net", "password": "x", "bssid": HOME_BSSID}
+
+
+def test_pair_py_wrong_mac_and_dead_hotspot_give_plain_errors(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [("Net", HOME_BSSID)])
+    try:
+        res = _run_py(tmp_path, srv, "--mac", "11:22:33:44:55:66", "--ssid", "Net", "--password", "x")
+    finally:
+        srv.close()
+    assert res.returncode == 1 and "Traceback" not in res.stderr
+    assert "MAC" in res.stdout
+
+    dead = socket.socket()
+    dead.bind(("127.0.0.1", 0))
+    port = dead.getsockname()[1]
+    dead.close()  # nothing listens here any more
+    script = tmp_path / "dead.py"
+    script.write_text(render_pair_script(broker_host=BROKER, auth_url=AUTH, mqtt_port=PORT), encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, str(script), "--host", "127.0.0.1", "--port", str(port), *_PY_QUIET],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode == 1 and "Traceback" not in res.stderr
+    assert "WINIX SMART" in res.stdout
+    assert "Waiting for it" not in res.stdout  # --no-wait fails at once
+
+
+@pytest.mark.skipif(_pwsh() is None, reason="PowerShell (pwsh) not installed")
+@pytest.mark.parametrize("ssid,password", HOSTILE)
+def test_pair_ps1_sends_exact_credentials(tmp_path: Path, ssid: str, password: str) -> None:
+    srv = FakePurifier("lower", [("Neighbour", b"\x01" * 6), (ssid, HOME_BSSID)])
+    try:
+        # Interactive-style inputs are avoided: SSID/password are passed as parameters.
+        res = _run_ps1(tmp_path, srv, "-Mac", MAC, "-Ssid", ssid, "-Password", password)
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert srv.error is None
+    assert srv.received["dp0200"]["uris"][2:] == [AUTH, BROKER]
+    assert srv.received["dp0200"]["port"] == PORT and srv.received["dp0200"]["end"]
+    assert srv.received["dp0400"] == {"ssid": ssid, "password": password, "bssid": HOME_BSSID}
+
+
+@pytest.mark.skipif(_pwsh() is None, reason="PowerShell (pwsh) not installed")
+def test_pair_ps1_hidden_network_and_wrong_mac(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [("Other", b"\x01" * 6)])
+    try:
+        res = _run_ps1(tmp_path, srv, "-Mac", MAC, "-Ssid", "Hidden Net", "-Bssid", "a1-b2-c3-d4-e5-f6", "-Password", "x")
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert srv.received["dp0400"] == {"ssid": "Hidden Net", "password": "x", "bssid": HOME_BSSID}
+
+    srv = FakePurifier("lower", [("Net", HOME_BSSID)])
+    try:
+        res = _run_ps1(tmp_path, srv, "-Mac", "11:22:33:44:55:66", "-Ssid", "Net", "-Password", "x")
+    finally:
+        srv.close()
+    assert res.returncode == 1 and "[ERROR]" in res.stdout and "MAC" in res.stdout
+
+    srv = FakePurifier("lower", [("Other", b"\x01" * 6)])
+    try:
+        res = _run_ps1(tmp_path, srv, "-Mac", MAC, "-Ssid", "Missing", "-Password", "x")
+    finally:
+        srv.close()
+    assert res.returncode == 1 and "5 GHz" in res.stdout
+
+
+def test_pair_py_waits_for_the_hotspot_then_completes(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [("Home WiFi", HOME_BSSID)], delay=2.5)  # hotspot "appears" after 2.5 s
+    started = time.monotonic()
+    try:
+        res = _run_py(
+            tmp_path, srv, "--home-ssid", "", "--mac", MAC, "--ssid", "Home WiFi", "--password", "pw",
+            "--wait-seconds", "30", quiet=False,
+        )
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Waiting for it" in res.stdout and "WINIX SMART" in res.stdout
+    assert time.monotonic() - started >= 2.0
+    assert srv.received["dp0400"]["ssid"] == "Home WiFi"
+
+
+def test_pair_py_gives_up_after_the_wait_and_no_wait_fails_at_once(tmp_path: Path) -> None:
+    srv = FakePurifier("lower", [], delay=60)  # never starts listening during the test
+    try:
+        started = time.monotonic()
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--password", "x")  # quiet => --no-wait
+        assert res.returncode == 1 and time.monotonic() - started < 8
+        assert "Waiting for it" not in res.stdout and "Traceback" not in res.stderr
+        res = _run_py(
+            tmp_path, srv, "--home-ssid", "", "--wait-seconds", "2", "--mac", MAC, "--password", "x", quiet=False
+        )
+        assert res.returncode == 1 and "Waiting for it" in res.stdout and "Traceback" not in res.stderr
+    finally:
+        srv.close()
+
+
+def test_pair_py_offers_the_home_network_as_default_and_enter_picks_it(tmp_path: Path) -> None:
+    scan = [("Neighbour", b"\x01" * 6), ("Home WiFi", HOME_BSSID)]
+    srv = FakePurifier("lower", scan)
+    try:
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--password", "pw", "--home-ssid", "Home WiFi", stdin="\n")
+    finally:
+        srv.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert 'press Enter to use "Home WiFi"' in res.stdout
+    assert srv.received["dp0400"] == {"ssid": "Home WiFi", "password": "pw", "bssid": HOME_BSSID}
+
+    # A home network the purifier cannot see is not offered; a bare Enter then just asks again.
+    srv = FakePurifier("lower", scan)
+    try:
+        res = _run_py(tmp_path, srv, "--mac", MAC, "--password", "pw", "--home-ssid", "Elsewhere", stdin="\n1\n")
+    finally:
+        srv.close()
+    assert "press Enter" not in res.stdout
+    assert srv.received["dp0400"]["ssid"] == "Neighbour"
+
+
+def test_pair_py_confirms_with_home_assistant_and_never_fails_a_good_pairing(tmp_path: Path) -> None:
+    ha = FakeHomeAssistant([0, 0, 1])  # first reading is the baseline
+    srv = FakePurifier("lower", [("Home WiFi", HOME_BSSID)])
+    try:
+        res = _run_py(
+            tmp_path, srv, "--mac", MAC, "--ssid", "Home WiFi", "--password", "pw", "--status-url", ha.url,
+        )
+    finally:
+        srv.close()
+        ha.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "[DONE]" in res.stdout
+
+    srv = FakePurifier("lower", [("Home WiFi", HOME_BSSID)])
+    try:
+        res = _run_py(
+            tmp_path, srv, "--mac", MAC, "--ssid", "Home WiFi", "--password", "pw",
+            "--status-url", "http://127.0.0.1:1/openix/pair/status", "--confirm-seconds", "1",
+        )
+    finally:
+        srv.close()
+    assert res.returncode == 0 and "[SUCCESS]" in res.stdout  # unreachable Home Assistant is only a note
+    assert "could not reach Home Assistant" in res.stdout and "Traceback" not in res.stderr
+
+
+def _load_script_namespace() -> dict:
+    ns: dict = {"__name__": "openix_pair_under_test"}
+    exec(compile(render_pair_script(broker_host=BROKER, auth_url=AUTH, mqtt_port=PORT), "pair.py", "exec"), ns)
+    return ns
+
+
+def _detect(system: str, outputs: dict[tuple[str, ...], str]) -> str:
+    ns = _load_script_namespace()
+
+    class _Platform:
+        @staticmethod
+        def system() -> str:
+            return system
+
+    ns["platform"] = _Platform
+    ns["_cmd_output"] = lambda cmd, timeout=3.0: outputs.get(tuple(cmd), "")
+    return ns["detect_home_ssid"]()
+
+
+def test_home_network_detection_per_os_and_hidden_names_are_ignored() -> None:
+    netsh = ("    Name                   : Wi-Fi\n    State                  : connected\n"
+             "    SSID                   : Home WiFi\n    BSSID                  : aa:bb:cc:dd:ee:ff\n")
+    assert _detect("Windows", {("netsh", "wlan", "show", "interfaces"): netsh}) == "Home WiFi"
+    assert _detect("Windows", {("netsh", "wlan", "show", "interfaces"): netsh.replace("Home WiFi", "")}) == ""
+    ports = "Hardware Port: Ethernet\nDevice: en5\n\nHardware Port: Wi-Fi\nDevice: en1\n"
+    mac = {("networksetup", "-listallhardwareports"): ports,
+           ("networksetup", "-getairportnetwork", "en1"): "Current Wi-Fi Network: Home WiFi\n"}
+    assert _detect("Darwin", mac) == "Home WiFi"
+    hidden = {("networksetup", "-listallhardwareports"): ports,
+              ("networksetup", "-getairportnetwork", "en1"): "You are not associated with an AirPort network.\n",
+              ("ipconfig", "getsummary", "en1"): "  SSID : <redacted>\n"}
+    assert _detect("Darwin", hidden) == ""
+    summary = {**hidden, ("ipconfig", "getsummary", "en1"): "  SSID : Home WiFi\n"}
+    assert _detect("Darwin", summary) == "Home WiFi"
+    nm = {("nmcli", "-t", "-f", "active,ssid", "dev", "wifi"): "no:Other\nyes:Home\\:Net\n"}
+    assert _detect("Linux", nm) == "Home:Net"
+    assert _detect("Linux", {("iwgetid", "-r"): "Home WiFi\n"}) == "Home WiFi"
+    assert _detect("Linux", {("iwgetid", "-r"): "WINIX SMART 1234\n"}) == ""  # already on the setup network
+
+
+def test_command_helper_never_raises_or_hangs() -> None:
+    ns = _load_script_namespace()
+    assert ns["_cmd_output"](["definitely-not-a-real-command-xyz"]) == ""
+    started = time.monotonic()
+    assert ns["_cmd_output"]([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5) == ""
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.skipif(_pwsh() is None, reason="PowerShell (pwsh) not installed")
+def test_pair_ps1_waits_for_hotspot_default_network_and_confirms(tmp_path: Path) -> None:
+    ha = FakeHomeAssistant([0, 1])
+    srv = FakePurifier("lower", [("Neighbour", b"\x01" * 6), ("Home WiFi", HOME_BSSID)], delay=2.5)
+    try:
+        res = _run_ps1(
+            tmp_path, srv, "-HomeSsid", "Home WiFi", "-Mac", MAC, "-Password", "pw",
+            "-WaitSeconds", "30", "-StatusUrl", ha.url, stdin="\n", quiet=False,
+        )
+    finally:
+        srv.close()
+        ha.close()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Waiting for it" in res.stdout and 'press Enter to use "Home WiFi"' in res.stdout
+    assert "[DONE]" in res.stdout
+    assert srv.received["dp0400"]["ssid"] == "Home WiFi"
+
+    srv = FakePurifier("lower", [], delay=60)
+    try:
+        started = time.monotonic()
+        res = _run_ps1(tmp_path, srv, "-Mac", MAC, "-Password", "x")  # quiet => -NoWait
+        assert res.returncode == 1 and "[ERROR]" in res.stdout and "Waiting for it" not in res.stdout
+        assert time.monotonic() - started < 30
+    finally:
+        srv.close()
+
+
+def test_generated_scripts_are_ascii_only() -> None:
+    # Windows PowerShell 5.1 reads BOM-less files as ANSI: any non-ASCII byte can become a
+    # smart quote and break parsing.
+    for text in (
+        render_pair_ps1(broker_host=BROKER, auth_url=AUTH, mqtt_port=PORT),
+        render_pair_script(broker_host=BROKER, auth_url=AUTH, mqtt_port=PORT),
+    ):
+        assert text.isascii()
+
+
+def test_hostile_broker_values_cannot_break_out_of_the_scripts() -> None:
+    evil = "x'; Remove-Item -Recurse /; '\"\n"
+    ps1 = render_pair_ps1(broker_host=evil, auth_url=evil, mqtt_port=PORT)
+    assert "\n; Remove-Item" not in ps1 and ps1.count("Remove-Item") == 2
+    py = render_pair_script(broker_host=evil, auth_url=evil, mqtt_port=PORT)
+    ast.parse(py)
+
+
+# --- strings.json completeness -------------------------------------------------------------
+
+def _flow_ids() -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
+    """Static scan of config_flow.py: steps, abort reasons and error keys per flow class."""
+    tree = ast.parse((ROOT / "custom_components/openix/config_flow.py").read_text(encoding="utf-8"))
+    steps: dict[str, set[str]] = {"config": set(), "options": set()}
+    aborts: dict[str, set[str]] = {"config": set(), "options": set()}
+    errors: dict[str, set[str]] = {"config": set(), "options": set()}
+    helper_errors: set[str] = set()
+    for fn in [n for n in tree.body if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(fn):
+            if fn.name == "_format_cert_error" and isinstance(node, ast.Set):
+                helper_errors.update(e.value for e in node.elts if isinstance(e, ast.Constant))
+            if fn.name in ("_validate_ports", "_host_error") and isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
+                first = node.value.elts[0]
+                if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                    helper_errors.add(first.value)
+    for cls in [n for n in tree.body if isinstance(n, ast.ClassDef)]:
+        key = "options" if "Options" in cls.name else "config"
+        for node in ast.walk(cls):
+            if isinstance(node, ast.AsyncFunctionDef) and node.name.startswith("async_step_"):
+                steps[key].add(node.name[len("async_step_"):])
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, "attr", "")
+                if name == "async_abort":
+                    aborts[key].update(
+                        kw.value.value for kw in node.keywords
+                        if kw.arg == "reason" and isinstance(kw.value, ast.Constant)
+                    )
+                if name == "_abort_if_unique_id_configured":
+                    aborts[key].add("already_configured")
+                if name == "async_set_unique_id":
+                    aborts[key].add("already_in_progress")  # raised by HA while another flow is open
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                for t in node.targets:
+                    if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == "errors":
+                        errors[key].add(node.value.value)
+    for key in errors:
+        errors[key] |= helper_errors
+    return steps, aborts, errors
+
+
+# Steps that only act and abort (no form, menu or progress screen), so they have no text.
+NO_SCREEN_STEPS = {"pair_finish"}
+
+
+def test_every_flow_step_error_and_abort_has_a_translation() -> None:
+    base = ROOT / "custom_components/openix"
+    strings = json.loads((base / "strings.json").read_text(encoding="utf-8"))
+    assert (base / "strings.json").read_bytes() == (base / "translations/en.json").read_bytes()
+    steps, aborts, errors = _flow_ids()
+    for flow in ("config", "options"):
+        section = strings[flow]
+        assert steps[flow] and errors[flow]
+        for step in steps[flow] - NO_SCREEN_STEPS:
+            assert step in section["step"], f"{flow} step {step!r} has no translation"
+        for reason in aborts[flow]:
+            assert reason in section["abort"], f"{flow} abort {reason!r} has no translation"
+        for err in errors[flow]:
+            assert err in section["error"], f"{flow} error {err!r} has no translation"
+
+
+def _menus_and_progress() -> tuple[set[str], dict[str, set[str]]]:
+    """Static scan of config_flow.py: progress actions and {menu step: option ids} it shows."""
+    tree = ast.parse((ROOT / "custom_components/openix/config_flow.py").read_text(encoding="utf-8"))
+    progress: set[str] = set()
+    menus: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        kws = {kw.arg: kw.value for kw in node.keywords}
+        name = getattr(node.func, "attr", "")
+        if name == "async_show_progress" and isinstance(kws.get("progress_action"), ast.Constant):
+            progress.add(kws["progress_action"].value)
+        if name == "async_show_menu" and isinstance(kws.get("step_id"), ast.Constant):
+            opts = kws.get("menu_options")
+            assert isinstance(opts, ast.List), "menu_options must be a literal list"
+            menus[kws["step_id"].value] = {e.value for e in opts.elts}
+    return progress, menus
+
+
+def test_wizard_progress_and_menus_have_translations_and_real_steps() -> None:
+    base = ROOT / "custom_components/openix"
+    options = json.loads((base / "strings.json").read_text(encoding="utf-8"))["options"]
+    steps, _aborts, errors = _flow_ids()
+    progress, menus = _menus_and_progress()
+    assert "wait_for_purifier" in progress
+    for action in progress:
+        text = options["progress"][action]
+        # The placeholders the wizard supplies must be the only ones the text uses.
+        used = set(re.findall(r"\{(\w+)\}", text))
+        assert used <= {"pair_url", "mac_cmd", "win_cmd"}, used
+    assert {"init", "pair_next", "pairing_timed_out"} <= set(menus)
+    for step, opts in menus.items():
+        translated = options["step"][step]["menu_options"]
+        for opt in opts:
+            assert opt in translated, f"menu {step!r} option {opt!r} has no label"
+            assert opt in steps["options"], f"menu {step!r} option {opt!r} is not a step"
+    # The wizard's own error ids: the failure form and the naming retry.
+    assert {"auth_port_busy", "pairing_failed", "device_not_ready"} <= set(options["error"])
+    assert "device_not_ready" in errors["options"]
+
+
+def test_pair_commands_download_to_a_file_then_run_it() -> None:
+    mac, win = pair_commands("http://ha.local:8123/")
+    assert "http://ha.local:8123/openix/pair.py" in mac and "http://ha.local:8123/openix/pair.ps1" in win
+    # Piping into the interpreter would take the keyboard away from the helper's questions.
+    for cmd in (mac, win):
+        assert "|" not in cmd and "iex" not in cmd.lower()
+    assert "-o " in mac and "python3 " in mac
+    assert "-OutFile" in win and "-File" in win
+
+
+def _fake_hub(events: list[dict], newly: list[str]):
+    return SimpleNamespace(
+        pairing_active=True,
+        mqtt_port=8883,
+        auth_url="https://openix.example.com:47000/auth",
+        cert_store=SimpleNamespace(broker_host="openix.example.com"),
+        devices={},
+        get_pairing_snapshot=lambda: {
+            "active": True,
+            "remaining_s": 500,
+            "newly_paired": newly,
+            "connected_devices": [],
+            "events": events,
+        },
+    )
+
+
+def _view_request(hub):
+    from aiohttp import web
+    from aiohttp.test_utils import make_mocked_request
+
+    app = web.Application()
+    app["hass"] = SimpleNamespace(data={"openix": {"active_hub": hub}})
+    return make_mocked_request("GET", "/openix/pair", headers={"Host": "ha.local:8123"}, app=app)
+
+
+def test_pair_page_shows_one_command_per_os_with_copy_buttons_and_checklist() -> None:
+    import asyncio
+
+    resp = asyncio.run(OpenixPairPageView().get(_view_request(_fake_hub([], []))))
+    page = resp.text
+    mac, win = pair_commands("http://ha.local:8123")
+    assert resp.status == 200
+    assert html.escape(mac) in page and html.escape(win) in page
+    assert page.count("onclick=\"copyCmd(") == 2
+    assert "The purifier asked Home Assistant for its certificate" in page
+    assert "The purifier is connected" in page
+    assert "Stuck?" in page
+    assert "mTLS" not in page and "{{" not in page
+
+
+def test_pair_status_events_carry_the_stage_for_the_page_checklist() -> None:
+    import asyncio
+
+    events = [
+        {"time": "10:00:00", "level": "info", "message": "x", "meta": {"stage": "cert_issued", "mac": "AA"}},
+        {"time": "10:00:05", "level": "info", "message": "y", "meta": {}},
+    ]
+    resp = asyncio.run(OpenixPairStatusView().get(_view_request(_fake_hub(events, ["id1"]))))
+    body = json.loads(resp.text)
+    assert [e["stage"] for e in body["events"]] == ["cert_issued", ""]
+    assert body["newly_paired_count"] == 1
+    assert "AA" not in resp.text  # the purifier's MAC never leaves the hub

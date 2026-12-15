@@ -174,11 +174,21 @@ class OpenixCertStore:
         self._store = store
         self._data: dict[str, Any] = {}
         self._loaded = False
+        # Serialises first-run key generation: two overlapping loads must never mint two
+        # different Local Device CAs (that would orphan every paired purifier).
+        self._load_lock = asyncio.Lock()
+        # Serialises renewals so the timer, service call and options flow never order twice.
+        self._renew_lock = asyncio.Lock()
 
     async def async_load(self) -> None:
         """Load persisted key material from HA storage, creating CA/identity on first run."""
         if self._loaded:
             return
+        async with self._load_lock:
+            if not self._loaded:
+                await self._async_load_locked()
+
+    async def _async_load_locked(self) -> None:
         stored = await self._store.async_load()
         self._data = dict(stored) if isinstance(stored, dict) else {}
         changed = False
@@ -202,9 +212,11 @@ class OpenixCertStore:
             self._data["server_key_pem"] = dump_private_key_pem(srv_key)
             changed = True
 
-        self._loaded = True
+        # Only hand out freshly generated keys once they are persisted: a failed first save must
+        # fail loudly (setup retries) instead of running on a CA that vanishes at the next restart.
         if changed:
             await self.async_save()
+        self._loaded = True
 
     async def async_save(self) -> None:
         """Persist current store state."""
@@ -353,6 +365,23 @@ class OpenixCertStore:
             acct_url = None
 
         client = AwsAcmeClient(session, directory, acct_key, account_url=acct_url)
+        # Register (or look up) the ACME account first and persist it immediately. AWS EAB
+        # credentials are single-use: if the order below fails (e.g. the domain CNAME is not
+        # active yet) a retry must reuse this same account instead of needing fresh EAB values.
+        acct_url = await client.ensure_account(eab_kid=eab_kid, eab_hmac=eab_hmac)
+        # Do not swap the saved account of a working ACME setup for one on a different
+        # directory until an order has actually succeeded (a failed attempt must change nothing).
+        replaces_live_account = (
+            self.mode == CERT_MODE_AWS_ACME and self._data.get("acme_directory") != directory
+        )
+        if not replaces_live_account and (
+            self._data.get("acme_directory") != directory
+            or self._data.get("acme_account_url") != acct_url
+        ):
+            self._data["acme_directory"] = directory
+            self._data["acme_account_key_pem"] = dump_private_key_pem(acct_key)
+            self._data["acme_account_url"] = acct_url
+            await self.async_save()
         result = await client.issue_certificate(
             host,
             self._get_server_key(),
@@ -412,29 +441,30 @@ class OpenixCertStore:
         Returns True if a new certificate was issued, False if not needed or manual mode.
         """
         await self.async_load()
-        status = self.get_status()
-        if not force and status.valid and not status.needs_renewal:
-            return False
+        async with self._renew_lock:
+            status = self.get_status()
+            if not force and status.valid and not status.needs_renewal:
+                return False
 
-        if self.mode == CERT_MODE_RELAY:
-            await self.async_provision_relay(session, self.relay_url)
-            return True
-        if self.mode == CERT_MODE_AWS_ACME:
-            if not self.broker_host or not self.acme_directory:
-                raise CertProvisionError("Missing saved AWS ACME configuration for renewal")
-            await self.async_provision_aws_acme(
-                session, self.broker_host, self.acme_directory
-            )
-            return True
-        # Manual mode cannot auto-renew
-        if not status.valid or status.needs_renewal:
-            _LOGGER.warning(
-                "Openix manual certificate for %s needs attention (days_remaining=%s, error=%s)",
-                self.broker_host,
-                status.days_remaining,
-                status.error,
-            )
-        return False
+            if self.mode == CERT_MODE_RELAY:
+                await self.async_provision_relay(session, self.relay_url)
+                return True
+            if self.mode == CERT_MODE_AWS_ACME:
+                if not self.broker_host or not self.acme_directory:
+                    raise CertProvisionError("Missing saved AWS ACME configuration for renewal")
+                await self.async_provision_aws_acme(
+                    session, self.broker_host, self.acme_directory
+                )
+                return True
+            # Manual mode cannot auto-renew
+            if not status.valid or status.needs_renewal:
+                _LOGGER.warning(
+                    "Openix manual certificate for %s needs attention (days_remaining=%s, error=%s)",
+                    self.broker_host,
+                    status.days_remaining,
+                    status.error,
+                )
+            return False
 
     async def async_build_ssl_context(self, *, require_client_cert: bool) -> ssl.SSLContext:
         """Build the TLS 1.2 SSLContext off the event loop."""
@@ -452,15 +482,16 @@ class OpenixCertStore:
         ctx.maximum_version = ssl.TLSVersion.TLSv1_2
         ctx.set_ciphers(C545_TLS_CIPHERS)
 
-        # Load server cert+key via ephemeral 0600 temp files (stdlib ssl requires paths)
+        # Load server cert+key via ephemeral temp files (stdlib ssl requires paths). The
+        # directory is 0700 and the key file is created 0600 so it is never readable by others.
         tmp_dir = tempfile.mkdtemp(prefix="openix-tls-")
         try:
-            os.chmod(tmp_dir, 0o700)
             cert_path = Path(tmp_dir) / "fullchain.pem"
             key_path = Path(tmp_dir) / "server.key"
             cert_path.write_text(self.server_cert_pem, encoding="ascii")
-            key_path.write_text(self.server_key_pem, encoding="ascii")
-            os.chmod(key_path, 0o600)
+            key_fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(key_fd, "w", encoding="ascii") as key_file:
+                key_file.write(self.server_key_pem)
             ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
         finally:
             for name in ("fullchain.pem", "server.key"):

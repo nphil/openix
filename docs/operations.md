@@ -15,8 +15,9 @@ Winix C545(s)  ── TLS 1.2 + strict local mTLS (:8894) ──▶  Home Assist
 ```
 
 - **Local mTLS MQTT broker:** Listens on TCP port **`8894`** by default (auto-checked free port, well clear of Mosquitto's `1883`/`8883`/`8884`). Enforces TLS 1.2 (`AES128-SHA256:AES256-SHA256`), strict client certificate verification against Home Assistant's 25-year **`Openix Local Device CA`**, OS TCP keepalive (`30 s` idle / `10 s` × `3` probes + `15 s` `TCP_USER_TIMEOUT`), and a **`45 s`** TLS handshake timeout to handle multiple purifiers signing RSA-2048 concurrently (~14.5 s each on `WFM60-SFP201`).
-- **On-demand pairing listener:** Local HTTPS `/auth` (`:443` by default) is **closed** during normal operation and opens only while you run **Configure → Pair a New Winix C545 Purifier** (or call `openix.start_pairing`), auto-closing when pairing ends or the window expires.
-- **Persistent state storage:** Openix persists certificates in `.storage/openix.certs` and each purifier's last known operating state & power-outage preference in `.storage/openix.device_states`.
+- **On-demand pairing listener:** Local HTTPS `/auth` (`:443` by default) is **closed** during normal operation and opens only while the **Configure → Pair a New Winix C545 Purifier** wizard is on screen (or after `openix.start_pairing`). It closes when the wizard finishes or is dismissed, or when the 10-minute window runs out.
+- **Persistent state storage:** Openix persists certificates in `.storage/openix.certs` (private keys, file mode `0600`) and each purifier's last known operating state & power-outage preference in `.storage/openix.device_states`. State is written when something worth keeping changes (power, mode, speed, PlasmaWave, air quality level, filter hours, firmware), not on every raw sensor reading.
+- **One update per change:** a request such as "High" from Off + Auto needs three commands (power on, Manual, speed), each confirmed by its own full report in about 100 ms. Openix runs them as one operation per purifier and publishes the result once, so dashboards and Apple Home never show the in-between states. A step the purifier does not confirm within 4.5 s stops the operation and shows an error.
 - **Zero Winix cloud dependency:** Daily control, telemetry, pairing, and reboots work 100% locally on your LAN. Only broker certificate renewal (every ~30 days) uses HTTPS outbound.
 
 ---
@@ -27,7 +28,7 @@ Stock Winix C545 firmware requires an **Amazon Root CA 1** RSA-2048 server certi
 
 ### How Renewal Works Automatically
 1. Openix checks certificate health twice daily (`12 h` interval) and automatically renews **15 days before expiry** (~every 30 days) for both **Quick Setup (Relay)** and **Your Own Domain (AWS ACME)** modes.
-2. When a new certificate is issued, Openix verifies the full chain offline (accepting both self-signed and Starfield G2 cross-signed Amazon Root CA 1 roots), saves it to `.storage/openix.certs`, and hot-reloads the local mTLS listener (`async_reload_tls()`). Connected purifiers reconnect automatically within ~15–20 seconds — **zero re-pairing required**.
+2. When a new certificate is issued, Openix verifies the full chain offline (accepting both self-signed and Starfield G2 cross-signed Amazon Root CA 1 roots), saves it to `.storage/openix.certs`, builds the new TLS context, and only then restarts the local mTLS listener (`async_reload_tls()`). Purifiers reconnect on their own within ~15–35 seconds and their entities keep their state meanwhile (reconnect grace) — **zero re-pairing required**. If the restart fails, the old listener keeps running where possible and Openix retries every minute until the broker is back.
 3. **Offline-first startup:** If Home Assistant boots during an internet outage while the active certificate is still valid, Openix starts the local broker immediately without waiting for internet and retries renewal in the background every **15 minutes** until internet returns.
 
 ### Manual Renewal & Switching Modes
@@ -44,7 +45,9 @@ Stock Winix C545 firmware requires an **Amazon Root CA 1** RSA-2048 server certi
   - When a purifier that was running before the outage cold-boots (`A240` + initial `A210` with `A02="0"`), Openix automatically powers it back on and restores its previous operating mode, fan speed, and PlasmaWave setting.
   - Turning a purifier off manually (via panel or Home Assistant) never triggers restoration, and disabling the per-purifier switch leaves the unit off after power loss.
 - **Whole-home power outage (router + HA + purifiers):** Purifiers retry DHCP, NTP (`pool.ntp.org:123`), local DNS, and TLS `:8894` until your router and Home Assistant finish booting. For cold-boot survival during a simultaneous **internet** outage, redirect UDP `:123` (NTP) on your router to a local NTP server on your LAN.
-- **Silently unplugged / Wi-Fi drop:** OS TCP keepalive detects dead sockets within ~60 seconds and marks the purifier `unavailable` (`Connected = off`). When it returns, it reconnects cleanly without restarting Home Assistant.
+- **Short drops (Wi-Fi blip, certificate renewal, Home Assistant restart):** the **Connected** sensor turns off at once, but the purifier's other entities keep their last state for up to **90 seconds** (`RECONNECT_GRACE_S`) and only then become `unavailable`. A reconnect inside that time is invisible to dashboards, automations and Apple Home. Commands sent during the gap fail with "The purifier is offline". After a Home Assistant restart the saved state is shown for the same 90 seconds while purifiers reconnect.
+- **Silently unplugged / Wi-Fi gone:** OS TCP keepalive detects the dead socket within ~60 seconds; 90 seconds later the entities become `unavailable`. When the purifier returns, it reconnects cleanly without restarting Home Assistant.
+- **What Home Assistant cannot know:** the purifier has no "tell me your state" message and stays silent while nothing changes. If someone presses its buttons while it is disconnected, Home Assistant shows the saved state until the next report. Any command or button press produces a full report and corrects it.
 
 ---
 
@@ -74,6 +77,9 @@ If you self-host your own zero-AWS relay (default public relay: `https://openix.
 | **Port busy during setup (`8894` or `443`)** | Openix auto-picks a free MQTT port starting at `8894` (avoiding Mosquitto `8883`/`8884`). If port `443` is occupied by another HA add-on during pairing, stop it briefly or change the pairing port under **Hub Ports & Certificate Status**. |
 | **Purifier Wi-Fi light keeps blinking after pairing** | Confirm your phone/laptop rejoined home Wi-Fi, the pairing window is still open (`Configure → Pair a New Winix C545 Purifier`), your router DNS resolves `<broker-host>` to HA from the purifier's Wi-Fi/VLAN, and firewall rules allow the purifier's VLAN to reach HA on `:443` (pairing) and `:8894` (MQTT). |
 | **Check Filter red light won't clear from HA** | Confirmed read-only on stock C545 firmware (`A211` writes to `A21` are ignored). Press and hold the physical **Filter Reset** pinhole on the purifier for **5 seconds**; Home Assistant immediately receives `A21="0"` and updates filter life to `100%`. |
+| **"The purifier did not confirm the change"** | The purifier received the command but sent no report within 4.5 s. Try again; if it repeats, check the purifier's Wi-Fi signal and the **Connected** sensor. |
+| **A purifier cannot be deleted** | Home Assistant only removes a purifier that is not connected. Unplug it (or pair it elsewhere), wait for **Connected** to turn off, then delete the device. |
+| **Cards overlap in a sections dashboard** | A fixed `rows` value was saved for the card. Remove `rows` from the card's layout (or set it to `auto`); the card sets its own height. |
 | **Card shows old UI after an update** | Clear browser cache or pull down to refresh the Home Assistant Companion App to load the latest `/openix_static/openix-card.js?v=...` bundle. |
 
 ### Returning a Purifier to Stock Winix Smart
@@ -83,6 +89,26 @@ If you self-host your own zero-AWS relay (default public relay: `https://openix.
 
 ---
 
-## 6. Legacy Standalone CLI (`tools/lan/`)
+## 6. Apple Home (HomeKit)
+
+The purifiers are exposed through Home Assistant's HomeKit Bridge as **air purifier** accessories with a YAML-configured bridge (`type: air_purifier` plus the two filter links; example in the [README](../README.md#apple-home-homekit)). The fan entity is shaped for it: presets are only `auto` and `sleep`, fixed speeds are the percentage (25 / 50 / 75 / 100 %, `percentage_step` 25), and Sleep reports no percentage. HomeKit therefore shows power, Auto / Manual, a four-stop speed slider and a Sleep switch, and filter life from the linked entities. Air quality is not exposed (HomeKit Bridge needs a PM2.5 value; the C545 has an odor sensor).
+
+---
+
+## 7. Tests
+
+```bash
+# Fast suite: protocol, broker, certificates, relay, pairing helpers (Home Assistant is stubbed)
+uv run --with pytest --with aiohttp --with cryptography pytest -v tests/
+# Inside a real Home Assistant test instance: entities, no-flapping, reconnect grace, restart, removal, pairing wizard
+uv run --with pytest-homeassistant-custom-component pytest -q tests_ha
+node relay/worker/test_worker.mjs
+python3 tools/softap_provision.py --self-test
+node --check custom_components/openix/www/openix-card.js
+```
+
+---
+
+## 8. Legacy Standalone CLI (`tools/lan/`)
 
 The original single-unit Node.js prototype (`tools/lan/serve.py`, `tools/lan/broker.mjs`, `tools/lan/openix.py`) used during initial protocol verification has been superseded by the self-contained Home Assistant integration and is kept only as a minimal protocol reference.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Awaitable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
@@ -14,6 +15,8 @@ import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
@@ -21,10 +24,7 @@ from homeassistant.helpers.storage import Store
 from .auth_server import OpenixAuthServer
 from .certs import CertStatus, OpenixCertStore, STORAGE_KEY, STORAGE_VERSION
 from .const import (
-    ATTR_FAN,
-    ATTR_MODE,
-    ATTR_PLASMA,
-    ATTR_POWER,
+    BROKER_RESTART_RETRY_S,
     CERT_CHECK_INTERVAL_S,
     CERT_RETRY_INTERVAL_S,
     DEFAULT_AUTH_PORT,
@@ -32,20 +32,29 @@ from .const import (
     DEFAULT_MQTT_PORT,
     DEFAULT_PAIRING_TIMEOUT_S,
     DOMAIN,
-    FAN_SLEEP,
-    FAN_SPEED_TO_CODE,
-    MODE_AUTO,
-    MODE_MANUAL,
+    RECONNECT_GRACE_S,
     SIGNAL_DEVICE_NEW,
+    SIGNAL_DEVICE_REMOVED,
     SIGNAL_DEVICE_UPDATE,
     SIGNAL_PAIRING_UPDATE,
+    STATE_SAVE_DELAY_S,
     STATE_STORAGE_KEY,
     STATE_STORAGE_VERSION,
 )
-from .mqtt_server import OpenixDevice, OpenixMqttServer, PowerOutageSnapshot
+from .mqtt_server import (
+    OpenixCommandError,
+    OpenixDevice,
+    OpenixMqttServer,
+    PowerOutageSnapshot,
+)
 from .protocol import PurifierState
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _normalize_mac(value: str) -> str:
+    """Bare upper-case hex, so `84:72:07:AA:BB:CC` and `847207aabbcc` compare equal."""
+    return "".join(ch for ch in value if ch.isalnum()).upper()
 
 
 @dataclass(frozen=True)
@@ -206,7 +215,7 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
                 gw_note = f"Router {gateway} returned {', '.join(ips)}"
             elif rcode == 3:
                 gw_note = f"Router {gateway} returned NXDOMAIN"
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     # 2. Fallback to system resolver (covers Pi-hole, AdGuard Home, custom DNS servers)
@@ -263,7 +272,7 @@ class OpenixHub:
         self.auth_port = auth_port
 
         self.cert_store = OpenixCertStore(
-            Store(hass, STORAGE_VERSION, STORAGE_KEY)
+            Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True)
         )
         self._state_store: Store[dict[str, Any]] = Store(
             hass, STATE_STORAGE_VERSION, STATE_STORAGE_KEY
@@ -286,11 +295,18 @@ class OpenixHub:
 
         self._renewal_task: asyncio.Task[Any] | None = None
         self._pairing_timeout_task: asyncio.Task[Any] | None = None
-        self._state_save_task: asyncio.Task[Any] | None = None
         self._recovery_tasks: set[asyncio.Task[Any]] = set()
+        self._grace_timers: dict[str, asyncio.TimerHandle] = {}
+        self._saved_sigs: dict[str, tuple[Any, ...]] = {}
+        self._sw_versions: dict[str, tuple[str | None, str | None]] = {}
+        self._tls_reload_pending = False
+        self._stopped = False
         self._pairing_deadline: float = 0.0
         self._pairing_events: deque[dict[str, Any]] = deque(maxlen=40)
+        self._pairing_known_ids: set[str] = set()
+        self._pairing_issued_macs: set[str] = set()
         self._newly_paired_ids: list[str] = []
+        self._pairing_changed = asyncio.Event()
 
     @property
     def devices(self) -> dict[str, OpenixDevice]:
@@ -335,11 +351,16 @@ class OpenixHub:
             await self.cert_store.async_renew_if_needed(session)
 
         await self.mqtt_server.async_start()
+        self._stopped = False
+        for dev in self.devices.values():
+            self._saved_sigs[dev.device_id] = self._persist_sig(dev)
+            self._arm_grace_timer(dev)
         self.hass.data.setdefault(DOMAIN, {})["active_hub"] = self
         self._renewal_task = asyncio.create_task(self._renewal_loop())
 
     async def async_stop(self) -> None:
-        """Stop background tasks, flush saved state, and close local mTLS listeners."""
+        """Stop background tasks, close local mTLS listeners, and flush saved state."""
+        self._stopped = True
         if self._renewal_task is not None:
             self._renewal_task.cancel()
             try:
@@ -354,34 +375,42 @@ class OpenixHub:
             await asyncio.gather(*self._recovery_tasks, return_exceptions=True)
         self._recovery_tasks.clear()
 
-        if self._state_save_task is not None:
-            self._state_save_task.cancel()
-            self._state_save_task = None
-        await self._async_save_states()
+        for handle in self._grace_timers.values():
+            handle.cancel()
+        self._grace_timers.clear()
 
         await self.async_stop_pairing()
         await self.mqtt_server.async_stop()
+        await self._async_save_states()
         if self.hass.data.get(DOMAIN, {}).get("active_hub") is self:
             self.hass.data[DOMAIN].pop("active_hub", None)
 
     async def _renewal_loop(self) -> None:
-        """Check and auto-renew broker certs in the background with fast outage retry."""
+        """Keep the broker certificate fresh and the listener up, retrying quickly on failure."""
         status = self.cert_store.get_status()
         delay_s: float = 15.0 if status.needs_renewal else float(CERT_CHECK_INTERVAL_S)
         while True:
+            await asyncio.sleep(delay_s)
             try:
-                await asyncio.sleep(delay_s)
+                if not self.mqtt_server.is_running:
+                    # A failed listener restart must never leave purifiers offline until
+                    # the next Home Assistant restart
+                    await self.mqtt_server.async_start()
                 await self.async_renew_certificate(force=False)
                 delay_s = float(CERT_CHECK_INTERVAL_S)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
+                delay_s = float(
+                    CERT_RETRY_INTERVAL_S
+                    if self.mqtt_server.is_running
+                    else BROKER_RESTART_RETRY_S
+                )
                 _LOGGER.warning(
-                    "Openix automatic certificate renewal check failed (retrying in %d min): %s",
-                    CERT_RETRY_INTERVAL_S // 60,
+                    "Openix certificate/broker check failed (retrying in %d s): %s",
+                    int(delay_s),
                     err,
                 )
-                delay_s = float(CERT_RETRY_INTERVAL_S)
 
     async def _async_load_states(self) -> None:
         """Restore last known purifier states & power-outage preferences from HA storage."""
@@ -411,42 +440,55 @@ class OpenixHub:
                 restore_after_power_loss=bool(entry.get("restore_after_power_loss", True)),
             )
 
-    def _schedule_state_save(self) -> None:
-        """Debounce state persistence to HA storage so sensor chatter doesn't hammer disk."""
-        if self._state_save_task is not None and not self._state_save_task.done():
-            return
+    @staticmethod
+    def _persist_sig(dev: OpenixDevice) -> tuple[Any, ...]:
+        """Fields worth a disk write; raw sensor readings alone never trigger one."""
+        s = dev.state
+        return (
+            dev.mac_hint,
+            dev.restore_after_power_loss,
+            s.has_status,
+            s.power,
+            s.mode,
+            s.fan_speed,
+            s.plasmawave,
+            s.air_quality,
+            s.filter_hours,
+            s.rated_hours,
+            s.wifi_version,
+            s.mcu_version,
+            s.indicator_code,
+        )
 
-        async def _debounced() -> None:
-            try:
-                await asyncio.sleep(5.0)
-                await self._async_save_states()
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("Openix state save failed: %s", err)
-
-        self._state_save_task = asyncio.create_task(_debounced())
+    def _state_payload(self) -> dict[str, Any]:
+        return {
+            "devices": {
+                dev_id: {
+                    "mac_hint": dev.mac_hint,
+                    "restore_after_power_loss": dev.restore_after_power_loss,
+                    "state": dev.state.to_dict(),
+                }
+                for dev_id, dev in self.devices.items()
+            }
+        }
 
     async def _async_save_states(self) -> None:
         """Persist every known purifier's latest state & outage preference to HA storage."""
-        payload: dict[str, Any] = {"devices": {}}
-        for dev_id, dev in self.devices.items():
-            payload["devices"][dev_id] = {
-                "mac_hint": dev.mac_hint,
-                "restore_after_power_loss": dev.restore_after_power_loss,
-                "state": dev.state.to_dict(),
-            }
         try:
-            await self._state_store.async_save(payload)
+            await self._state_store.async_save(self._state_payload())
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Could not persist Openix device states: %s", err)
+            _LOGGER.warning("Could not persist Openix device states: %s", err)
 
     async def async_renew_certificate(self, *, force: bool = False) -> bool:
         """Renew the broker certificate if due (or forced) and reload TLS listeners."""
         session = async_get_clientsession(self.hass)
         renewed = await self.cert_store.async_renew_if_needed(session, force=force)
         if renewed:
+            self._tls_reload_pending = True
+        if self._tls_reload_pending:
+            # Stays pending across retries, so a failed reload is attempted again
             await self.mqtt_server.async_reload_tls()
+            self._tls_reload_pending = False
             _LOGGER.info("Openix broker certificate renewed and loaded cleanly")
         return renewed
 
@@ -464,11 +506,17 @@ class OpenixHub:
         self._pairing_events.append(
             {"time": stamp, "level": level, "message": message, "meta": meta or {}}
         )
+        if meta and meta.get("stage") == "cert_issued" and meta.get("mac"):
+            self._pairing_issued_macs.add(_normalize_mac(str(meta["mac"])))
         async_dispatcher_send(self.hass, SIGNAL_PAIRING_UPDATE)
 
     async def async_start_pairing(self, timeout_s: int = DEFAULT_PAIRING_TIMEOUT_S) -> None:
-        """Open a temporary local HTTPS /auth window so a new purifier can onboard."""
-        self._newly_paired_ids.clear()
+        """Open (or extend) a temporary local HTTPS /auth window so a new purifier can onboard."""
+        if not self.pairing_active:
+            # A fresh window; extending a running one keeps what was paired in it
+            self._newly_paired_ids.clear()
+            self._pairing_issued_macs.clear()
+            self._pairing_known_ids = set(self.devices)
         if self._pairing_timeout_task is not None:
             self._pairing_timeout_task.cancel()
             self._pairing_timeout_task = None
@@ -483,6 +531,7 @@ class OpenixHub:
                     "info", "Pairing window expired automatically."
                 )
                 await self.auth_server.async_stop()
+                self._pairing_changed.set()
             except asyncio.CancelledError:
                 raise
 
@@ -495,6 +544,22 @@ class OpenixHub:
             self._pairing_timeout_task = None
         self._pairing_deadline = 0.0
         await self.auth_server.async_stop()
+        self._pairing_changed.set()
+
+    async def async_wait_for_pairing(self, already_seen: Collection[str] = ()) -> str | None:
+        """Wait for the next purifier paired in this window.
+
+        Returns its device id, or None once the window has closed without one. Pass the
+        ids already handled to wait for a further purifier in the same window.
+        """
+        while True:
+            for device_id in self._newly_paired_ids:
+                if device_id not in already_seen:
+                    return device_id
+            if not self.pairing_active:
+                return None
+            self._pairing_changed.clear()
+            await self._pairing_changed.wait()
 
     def get_pairing_snapshot(self) -> dict[str, Any]:
         """Return a non-secret live status snapshot for the HA wizard and /openix/pair."""
@@ -524,9 +589,61 @@ class OpenixHub:
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_NEW, dev.device_id)
 
     def _on_device_update(self, dev: OpenixDevice) -> None:
-        if dev.state.has_status or dev.state.wifi_version or dev.state.mcu_version:
-            self._schedule_state_save()
+        if not self._stopped:
+            sig = self._persist_sig(dev)
+            if self._saved_sigs.get(dev.device_id) != sig:
+                self._saved_sigs[dev.device_id] = sig
+                if dev.state.has_status or dev.state.wifi_version or dev.state.mcu_version:
+                    # Debounced by HA's Store, which also flushes on shutdown
+                    self._state_store.async_delay_save(
+                        self._state_payload, STATE_SAVE_DELAY_S
+                    )
+            self._arm_grace_timer(dev)
+            self._sync_sw_version(dev)
         async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{dev.device_id}")
+
+    def _arm_grace_timer(self, dev: OpenixDevice) -> None:
+        """Re-publish a disconnected purifier the moment its reconnect grace runs out."""
+        handle = self._grace_timers.pop(dev.device_id, None)
+        if handle is not None:
+            handle.cancel()
+        if dev.connected or dev.link_lost_at is None:
+            return
+        remaining = RECONNECT_GRACE_S - (time.monotonic() - dev.link_lost_at)
+        if remaining > 0:
+            self._grace_timers[dev.device_id] = self.hass.loop.call_later(
+                remaining + 0.1, self._grace_expired, dev.device_id
+            )
+
+    def _grace_expired(self, device_id: str) -> None:
+        self._grace_timers.pop(device_id, None)
+        async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{device_id}")
+
+    def _sync_sw_version(self, dev: OpenixDevice) -> None:
+        """Keep the device registry firmware current (A240 can arrive after entity setup)."""
+        versions = (dev.state.wifi_version, dev.state.mcu_version)
+        if self._sw_versions.get(dev.device_id) == versions:
+            return
+        self._sw_versions[dev.device_id] = versions
+        sw_version = dev.sw_version
+        if sw_version is None:
+            return
+        registry = dr.async_get(self.hass)
+        identifier = (DOMAIN, dev.device_id)
+        # `async_get_device` is deprecated (identifiers are only unique per config entry)
+        entry = next(
+            (
+                device
+                for config_entry in self.hass.config_entries.async_entries(DOMAIN)
+                for device in dr.async_entries_for_config_entry(
+                    registry, config_entry.entry_id
+                )
+                if identifier in device.identifiers
+            ),
+            None,
+        )
+        if entry is not None and entry.sw_version != sw_version:
+            registry.async_update_device(entry.id, sw_version=sw_version)
 
     def _on_power_outage_boot(
         self, dev: OpenixDevice, snapshot: PowerOutageSnapshot
@@ -559,21 +676,7 @@ class OpenixHub:
                 snapshot.fan_speed,
                 snapshot.plasmawave,
             )
-            await self.async_set_power(device_id, True)
-            if snapshot.fan_speed == FAN_SLEEP:
-                await self.async_set_fan_speed(device_id, FAN_SLEEP)
-            elif snapshot.mode == MODE_AUTO:
-                await self.async_set_mode(device_id, MODE_AUTO)
-                if dev.state.plasmawave != snapshot.plasmawave:
-                    await self.async_set_plasmawave(device_id, snapshot.plasmawave)
-            else:
-                await self.async_set_mode(device_id, MODE_MANUAL)
-                if snapshot.fan_speed in FAN_SPEED_TO_CODE:
-                    await self.mqtt_server.async_send_command(
-                        device_id, ATTR_FAN, FAN_SPEED_TO_CODE[snapshot.fan_speed]
-                    )
-                if dev.state.plasmawave != snapshot.plasmawave:
-                    await self.async_set_plasmawave(device_id, snapshot.plasmawave)
+            await self.mqtt_server.async_restore_snapshot(device_id, snapshot)
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
@@ -591,44 +694,61 @@ class OpenixHub:
         if dev is None:
             return
         dev.restore_after_power_loss = enabled
+        self._saved_sigs[device_id] = self._persist_sig(dev)
         await self._async_save_states()
         async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{device_id}")
+
+    async def async_forget_device(self, device_id: str) -> bool:
+        """Drop a purifier that is gone for good; refused (False) while it is connected."""
+        dev = self.devices.get(device_id)
+        if dev is not None and dev.connected:
+            return False
+        self.devices.pop(device_id, None)
+        self._saved_sigs.pop(device_id, None)
+        self._sw_versions.pop(device_id, None)
+        handle = self._grace_timers.pop(device_id, None)
+        if handle is not None:
+            handle.cancel()
+        await self._async_save_states()
+        async_dispatcher_send(self.hass, SIGNAL_DEVICE_REMOVED, device_id)
+        return True
 
     def _on_pairing_device_connected(self, dev: OpenixDevice) -> None:
         if not self.pairing_active:
             return
+        is_new = dev.device_id not in self._pairing_known_ids
+        reissued = (
+            bool(dev.mac_hint)
+            and _normalize_mac(dev.mac_hint) in self._pairing_issued_macs
+        )
+        if not (is_new or reissued):
+            # An already-paired purifier merely reconnected while the window was open
+            return
         label = dev.mac_hint or dev.device_id
         if dev.device_id not in self._newly_paired_ids:
             self._newly_paired_ids.append(dev.device_id)
+        self._pairing_changed.set()
         self._record_pairing_event(
             "info",
             f"Purifier {label} ({dev.peer_ip}) connected over strict local mTLS! Ready in Home Assistant.",
             {"stage": "mqtt_connected", "device_id": dev.device_id, "mac": dev.mac_hint},
         )
 
-    async def async_set_power(self, device_id: str, on: bool) -> bool:
-        return await self.mqtt_server.async_send_command(
-            device_id, ATTR_POWER, "1" if on else "0"
-        )
+    async def _async_run(self, operation: Awaitable[None]) -> None:
+        """Run a purifier operation, turning delivery failures into a readable HA error."""
+        try:
+            await operation
+        except OpenixCommandError as err:
+            raise HomeAssistantError(str(err)) from err
 
-    async def async_set_mode(self, device_id: str, mode: str) -> bool:
-        code = "01" if mode == MODE_AUTO else "02"
-        return await self.mqtt_server.async_send_command(device_id, ATTR_MODE, code)
+    async def async_set_power(self, device_id: str, on: bool) -> None:
+        await self._async_run(self.mqtt_server.async_set_power(device_id, on))
 
-    async def async_set_fan_speed(self, device_id: str, speed: str) -> bool:
-        code = FAN_SPEED_TO_CODE.get(speed)
-        if not code:
-            raise ValueError(f"Unsupported fan speed: {speed!r}")
-        dev = self.devices.get(device_id)
-        # If powered off (or status not yet known), power on first so speed change applies cleanly
-        if dev and (not dev.has_status or not dev.state.power):
-            await self.async_set_power(device_id, True)
-        # Switching from Auto to a manual speed (especially the same speed) requires Manual mode
-        if dev and speed != FAN_SLEEP and dev.state.mode == MODE_AUTO:
-            await self.async_set_mode(device_id, MODE_MANUAL)
-        return await self.mqtt_server.async_send_command(device_id, ATTR_FAN, code)
+    async def async_set_auto(self, device_id: str) -> None:
+        await self._async_run(self.mqtt_server.async_set_auto(device_id))
 
-    async def async_set_plasmawave(self, device_id: str, on: bool) -> bool:
-        return await self.mqtt_server.async_send_command(
-            device_id, ATTR_PLASMA, "1" if on else "0"
-        )
+    async def async_set_fan_speed(self, device_id: str, speed: str) -> None:
+        await self._async_run(self.mqtt_server.async_set_speed(device_id, speed))
+
+    async def async_set_plasmawave(self, device_id: str, on: bool) -> None:
+        await self._async_run(self.mqtt_server.async_set_plasmawave(device_id, on))

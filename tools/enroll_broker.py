@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import subprocess
 import sys
 import tempfile
 import warnings
@@ -112,7 +113,10 @@ def main() -> None:
     except (messages.Error, errors.IssuanceError) as exc:
         problem = exc.error if isinstance(exc, errors.IssuanceError) else exc
         sys.exit(f'AWS ACME error: {problem.code}. Check the endpoint and role before retrying.')
-    except (errors.Error, RequestException, OSError, ValueError, getpass.GetPassWarning) as exc:
+    except (
+        errors.Error, RequestException, OSError, ValueError, getpass.GetPassWarning,
+        subprocess.CalledProcessError,  # openssl preflight (-ext needs OpenSSL 1.1.1+)
+    ) as exc:
         # Server responses and exception details may include enrollment data.
         sys.exit(f'Stopped ({type(exc).__name__}). Check AWS order status before retrying.')
 

@@ -18,13 +18,15 @@
 
 - **Zero Winix Cloud & Zero Winix Account:** Pair fresh or existing Winix C545 purifiers directly to Home Assistant in one guided pass. Works completely offline on your LAN (even with internet blocked).
 - **Zero External Dependencies:** Pure-Python in-process TLS 1.2 mTLS MQTT 3.1.1 broker and on-demand local `/auth` server (`requirements: []` in `manifest.json`).
-- **Low-Latency Local Push & Outage Resilience:** Measured ~111 ms command-to-confirmation round-trip over local mTLS, instant state restoration across Home Assistant restarts (even on `A100`-only reconnects), offline-first broker startup, OS TCP keepalive dead-socket detection, and optional automatic power-outage resume.
+- **Low-Latency Local Push & Outage Resilience:** Measured ~100 ms command-to-confirmation round-trip over local mTLS, instant state restoration across Home Assistant restarts (even on `A100`-only reconnects), offline-first broker startup, OS TCP keepalive dead-socket detection, and optional automatic power-outage resume.
+- **No Flapping:** A change that needs several steps on the purifier (power on → Manual → High) reaches Home Assistant as **one** state update, and a purifier that drops off for a moment (Wi-Fi blip, certificate renewal, Home Assistant restart) keeps its last state for up to 90 seconds instead of flipping to `unavailable`. Dashboards and Apple Home tiles stay steady.
 - **Multi-Unit Hub:** Run 1, 3, or more C545 purifiers on one Home Assistant hub — each authenticated with its own 25-year local mTLS client certificate.
 - **Three Flexible Certificate & Domain Options:**
   1. **Quick Setup (Zero AWS / Zero Domain):** Free automatic subdomain via the stateless Openix certificate relay (`https://openix.15ch.uk`). Your private key is generated and kept **strictly inside your Home Assistant** — it never leaves your network.
   2. **Your Own Domain (Automatic AWS ACM Public ACME):** Bring your own domain and free AWS ACM Public ACME endpoint. Openix mints and auto-renews certificates every 30 days inside Home Assistant.
   3. **Your Own Domain (Bring Your Own Certificate):** Supply your own Amazon Root CA 1 RSA-2048 certificate chain and key; Openix validates C545 compatibility offline.
-- **Bundled Animated Lovelace Card:** Auto-registered hardware-accurate Winix C545 card with live Air Quality LED (Blue / Amber / Red), airflow ribbons scaled by fan speed, PlasmaWave shimmer, HEPA filter gauge, and optimistic zero-lag controls.
+- **Bundled Dashboard Card:** Auto-registered Winix C545 card with the unit's air quality light (blue / amber / red), airflow that speeds up with the fan, PlasmaWave shimmer, filter life, and instant taps. Compact on phones, follows your Home Assistant theme.
+- **Apple Home Ready:** Each purifier can appear in HomeKit as a real air purifier (Auto/Manual, four speed stops, Sleep, filter life) — see [Apple Home (HomeKit)](#apple-home-homekit).
 
 ---
 
@@ -64,23 +66,15 @@ Openix solves this cleanly:
 
 ## Guided Purifier Pairing (No Winix App, Nothing to Install)
 
-Repeat for as many C545 purifiers as you own using any **Mac, Windows, or Linux computer with Wi-Fi** (phone browsers cannot open raw TCP connections to the purifier's setup hotspot):
+You need a **Mac, Windows or Linux computer with Wi-Fi** for about a minute per purifier. Nothing gets installed on it. (A phone cannot do this step: phone browsers are not allowed to talk to the purifier's setup Wi-Fi.)
 
-1. In Home Assistant, go to **Settings → Devices & Services → Openix → Configure → Pair a New Winix C545 Purifier**.
-2. While on your home Wi-Fi, save the pre-configured zero-install helper shown by the wizard:
-   - **Mac / Linux (Terminal):** `curl -fsSL http://<your-ha>/openix/pair.py -o openix_pair.py`
-   - **Windows (PowerShell — no Python required):** `irm http://<your-ha>/openix/pair.ps1 -OutFile openix_pair.ps1`
-3. Hold the **Wi-Fi** button on your Winix C545 for 3 seconds until the light blinks.
-4. Connect your computer to the **`WINIX SMART`** Wi-Fi network and run:
-   ```bash
-   # Mac / Linux:
-   python3 openix_pair.py
+1. In Home Assistant, go to **Settings → Devices & Services → Openix → Configure → Pair a New Winix C545 Purifier**. A waiting screen opens with one command for Mac / Linux and one for Windows, plus a link to a page with copy buttons and a live checklist.
+2. Paste the command into a terminal on the computer **while it is still on your home Wi-Fi**. It downloads a small helper (plain Python on Mac / Linux, PowerShell on Windows) and waits for you.
+3. Hold the **Wi-Fi** button on the purifier for 3 seconds until its light blinks, then join the Wi-Fi network whose name starts with **`WINIX SMART`** on the computer. The helper notices and carries on by itself.
+4. Pick your home 2.4 GHz Wi-Fi (press Enter if it is the one offered) and type its password. The password goes straight from the computer to the purifier; Home Assistant never sees or stores it.
+5. That's it. The computer hops back to your home Wi-Fi on its own, the helper tells you when the purifier has reached Home Assistant (usually 20–35 seconds), and the Home Assistant screen moves on by itself so you can **name the purifier and pick its room**. Then pair another one or finish.
 
-   # Windows PowerShell:
-   powershell -ExecutionPolicy Bypass -File .\openix_pair.ps1
-   ```
-   The helper automatically detects your purifier's MAC address, scans nearby 2.4 GHz Wi-Fi networks, lets you pick yours from a numbered list, and sends your local Home Assistant endpoints.
-5. Reconnect your computer to home Wi-Fi. Within ~20–35 seconds, the purifier downloads its 25-year local mTLS certificate from Home Assistant, turns its Wi-Fi light solid, and appears automatically in Home Assistant!
+Hidden network, or the list does not show yours? Choose `0) My network is not listed` and enter the name and the router's MAC address. The purifier only supports 2.4 GHz Wi-Fi.
 
 > **Note on ports:** Openix automatically picks a free local mTLS MQTT port (default `8894`, well clear of Mosquitto's `1883`/`8883`/`8884`) and pre-checks both ports before setup finishes. During the temporary pairing window, Openix listens on TLS port `443` by default (configurable under **Hub Ports & Certificate Status**) and closes automatically once you finish pairing.
 
@@ -90,7 +84,7 @@ Repeat for as many C545 purifiers as you own using any **Mac, Windows, or Linux 
 
 | Domain | Entity | Notes |
 | :--- | :--- | :--- |
-| `fan` | *(Purifier)* | Power, 4 speeds (`Low`, `Medium`, `High`, `Turbo`), presets (`Auto`, `Sleep`, `Manual`) |
+| `fan` | *(Purifier)* | Power, 4 speeds (`Low`, `Medium`, `High`, `Turbo` = 25 / 50 / 75 / 100 %), presets (`Auto`, `Sleep`). In Auto the percentage shows the speed the purifier picked; a fixed speed has no preset. |
 | `switch` | **PlasmaWave** | Toggle Winix PlasmaWave ionization |
 | `switch` | **Restore after power outage** | Automatically resumes the purifier's previous mode/speed after a power outage cold boot (configuration, default on) |
 | `sensor` | **Air quality** | `Good`, `Fair`, `Poor` (matches front/top LED indicator) |
@@ -103,7 +97,7 @@ Repeat for as many C545 purifiers as you own using any **Mac, Windows, or Linux 
 
 ---
 
-## Animated Winix C545 Dashboard Card
+## Winix C545 Dashboard Card
 
 Openix automatically serves and registers `openix-card` in Lovelace storage mode — no manual resource setup needed!
 
@@ -111,14 +105,53 @@ Add it from the visual card picker (**Openix Air Purifier**) or in YAML:
 
 ```yaml
 type: custom:openix-card
-entity: fan.winix_c545_xxxx
-name: Bedroom Purifier
-finish: white   # "white" (authentic C545) or "charcoal"
-show_filter: true
+entity: fan.bedroom_air_purifier
+name: Bedroom Purifier     # optional, defaults to the device name
+finish: white              # "white" (C545) or "charcoal"
+show_filter: true          # filter life row
+show_plasmawave: true      # PlasmaWave switch row
 ```
 
-- Automatically discovers sibling entities (`PlasmaWave`, `Air quality`, `Filter life`, diagnostics, firmware) from the same device.
-- Live AQI LED glow, speed-scaled airflow ribbons, PlasmaWave ion shimmer, optimistic instant taps, and a mobile-native diagnostics sheet.
+- One row of modes: **Auto, Sleep, Low, Med, High, Turbo**. In Auto, a small dot marks the speed the purifier is running at.
+- Air quality, filter life (turns amber at 10 %, red with **Replace** when due) and the PlasmaWave switch sit next to the illustration.
+- Tap the illustration for details: connection, sensor readings, filter hours, response time, firmware, and the **Turn back on after a power cut** switch.
+- The card sizes itself to its content (`rows: auto` in section dashboards), so cards never overlap. If you set a fixed `rows` value for the card in an older dashboard, remove it.
+- Finds the purifier's other entities by itself, also after you rename them.
+
+---
+
+## Apple Home (HomeKit)
+
+Home Assistant's **HomeKit Bridge** can show each purifier as a real **Air Purifier** accessory instead of a fan: power, Auto / Manual, a speed slider with four stops (Low, Medium, High, Turbo), a Sleep switch, and filter life with a "change filter" alert.
+
+The air purifier type and the filter links can only be set in YAML, so add a small dedicated bridge to `configuration.yaml`, restart Home Assistant, then add the bridge in the Home app with the pairing code shown under **Notifications**:
+
+```yaml
+homekit:
+  - name: Air Purifiers
+    port: 21090            # any free port
+    mode: bridge
+    filter:
+      include_entities:
+        - fan.bedroom_air_purifier
+    entity_config:
+      fan.bedroom_air_purifier:
+        type: air_purifier
+        linked_filter_change_indication_binary_sensor: binary_sensor.bedroom_air_purifier_filter_replacement
+        linked_filter_life_level_sensor: sensor.bedroom_air_purifier_filter_life
+```
+
+Repeat the two entity blocks for every purifier. Good to know:
+
+- Apple Home has no named speeds: the slider snaps to 25 / 50 / 75 / 100 %, which are Low / Medium / High / Turbo.
+- Air quality is not shown in Apple Home. HomeKit Bridge only accepts a PM2.5 particle reading, and the C545 reports Good / Fair / Poor from an odor sensor.
+- A command from Apple Home is confirmed by the purifier in about a tenth of a second, and Openix reports each change once, so tiles do not flicker.
+
+---
+
+## Removing a Purifier
+
+Unplug the purifier (or pair it somewhere else), wait until its **Connected** sensor turns off, then delete the device under **Settings → Devices & Services → Openix**. Home Assistant refuses to delete a purifier that is still connected, because it would simply reconnect and come back.
 
 ---
 

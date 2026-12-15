@@ -30,6 +30,14 @@ _LOGGER = logging.getLogger(__name__)
 _TOKEN_PATH_RE = re.compile(r"^/auth/register/token/([0-9A-Fa-f]{12})/?$")
 _AUTH_PATH_RE = re.compile(r"^/auth/register/auth/([0-9A-Fa-f]{12})/([A-Za-z0-9_-]{4,64})/?$")
 _TOKEN_ALPHABET = string.ascii_uppercase + string.digits
+_TOKEN_TTL_S = 300.0
+_MAX_PENDING_TOKENS = 64  # LAN noise must not be able to grow the token table without bound
+
+
+def _printable(text: str, limit: int = 80) -> str:
+    """Make untrusted LAN input safe for logs and the pairing UI (ASCII only, bounded)."""
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in text)
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "..."
 
 
 def _format_mac(mac_upper: str) -> str:
@@ -67,6 +75,7 @@ class OpenixAuthServer:
         self._server: asyncio.AbstractServer | None = None
         self._tokens: dict[str, tuple[str, float]] = {}  # mac_upper -> (token, expires_at)
         self._active_writers: set[asyncio.StreamWriter] = set()
+        self._lifecycle_lock = asyncio.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -84,51 +93,53 @@ class OpenixAuthServer:
 
     async def async_start(self) -> None:
         """Bind and start the TLS 1.2 /auth listener."""
-        if self._server is not None:
-            return
-        ssl_ctx = await self._certs.async_build_ssl_context(require_client_cert=False)
-        try:
-            self._server = await asyncio.start_server(
-                self._handle_client,
-                host=self.bind_host,
-                port=self.port,
-                ssl=ssl_ctx,
-                ssl_handshake_timeout=DEFAULT_HANDSHAKE_TIMEOUT_S,
-                reuse_address=True,
-            )
-        except OSError as err:
+        async with self._lifecycle_lock:
+            if self._server is not None:
+                return
+            ssl_ctx = await self._certs.async_build_ssl_context(require_client_cert=False)
+            try:
+                self._server = await asyncio.start_server(
+                    self._handle_client,
+                    host=self.bind_host,
+                    port=self.port,
+                    ssl=ssl_ctx,
+                    ssl_handshake_timeout=DEFAULT_HANDSHAKE_TIMEOUT_S,
+                    reuse_address=True,
+                )
+            except OSError as err:
+                self._emit(
+                    "error",
+                    f"Cannot bind local pairing endpoint on port {self.port}: {err}. "
+                    "If another app uses port 443, check Hub & Port Settings.",
+                    {"port": self.port, "error": str(err)},
+                )
+                raise
+            self._tokens.clear()
             self._emit(
-                "error",
-                f"Cannot bind local pairing endpoint on port {self.port}: {err}. "
-                "If another app uses port 443, check Hub & Port Settings.",
-                {"port": self.port, "error": str(err)},
+                "info",
+                f"Local pairing server listening on TLS port {self.port} — waiting for purifier.",
+                {"port": self.port},
             )
-            raise
-        self._tokens.clear()
-        self._emit(
-            "info",
-            f"Local pairing server listening on TLS port {self.port} — waiting for purifier.",
-            {"port": self.port},
-        )
 
     async def async_stop(self) -> None:
         """Stop the temporary /auth listener and clear pending tokens."""
-        self._tokens.clear()
-        if self._server is None:
-            return
-        server = self._server
-        self._server = None
-        server.close()
-        if hasattr(server, "close_clients"):
-            server.close_clients()
-        for w in list(self._active_writers):
-            await self._close_writer(w)
-        self._active_writers.clear()
-        try:
-            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
-        except Exception:  # noqa: BLE001
-            pass
-        self._emit("info", "Local pairing server closed.", None)
+        async with self._lifecycle_lock:
+            self._tokens.clear()
+            if self._server is None:
+                return
+            server = self._server
+            self._server = None
+            server.close()
+            if hasattr(server, "close_clients"):
+                server.close_clients()
+            for w in list(self._active_writers):
+                await self._close_writer(w)
+            self._active_writers.clear()
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._emit("info", "Local pairing server closed.", None)
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -163,7 +174,7 @@ class OpenixAuthServer:
                 await writer.drain()
                 return
 
-            response = self._route_request(path, peer_ip)
+            response = await self._route_request(path, peer_ip)
             writer.write(response)
             await writer.drain()
         except Exception as err:  # noqa: BLE001
@@ -183,7 +194,14 @@ class OpenixAuthServer:
             self._active_writers.discard(writer)
             await self._close_writer(writer)
 
-    def _route_request(self, path: str, peer_ip: str) -> bytes:
+    def _remember_token(self, mac_upper: str, token: str, now: float) -> None:
+        for stale in [m for m, (_, exp) in self._tokens.items() if exp < now]:
+            del self._tokens[stale]
+        while mac_upper not in self._tokens and len(self._tokens) >= _MAX_PENDING_TOKENS:
+            del self._tokens[min(self._tokens, key=lambda m: self._tokens[m][1])]
+        self._tokens[mac_upper] = (token, now + _TOKEN_TTL_S)
+
+    async def _route_request(self, path: str, peer_ip: str) -> bytes:
         now = time.monotonic()
 
         # Request #1: GET /auth/register/token/{MAC_UPPER}
@@ -191,7 +209,7 @@ class OpenixAuthServer:
         if m_tok:
             mac_upper = m_tok.group(1).upper()
             token = "".join(secrets.choice(_TOKEN_ALPHABET) for _ in range(10))
-            self._tokens[mac_upper] = (token, now + 300.0)
+            self._remember_token(mac_upper, token, now)
             self._emit(
                 "info",
                 f"Purifier {_format_mac(mac_upper)} ({peer_ip}) requested setup token — issued.",
@@ -234,7 +252,11 @@ class OpenixAuthServer:
 
             # One-time token consumed; mint 25-year local mTLS device cert + PKCS#1 private key
             del self._tokens[mac_upper]
-            device_cert_pem, private_key_pem = self._certs.mint_device_credentials(mac_upper)
+            # RSA-2048 key generation takes 0.1-2+ s: never on the event loop (it would stall the
+            # MQTT broker and every other purifier's handshake while a unit is pairing).
+            device_cert_pem, private_key_pem = await asyncio.to_thread(
+                self._certs.mint_device_credentials, mac_upper
+            )
             payload = {
                 "headers": {"resultCode": "S100", "resultMessage": "device Info generated"},
                 "body": {
@@ -251,10 +273,11 @@ class OpenixAuthServer:
             )
             return resp_bytes
 
+        safe_path = _printable(path)
         self._emit(
             "warning",
-            f"Unexpected pairing path '{path}' from {peer_ip}.",
-            {"stage": "unknown_path", "path": path, "ip": peer_ip},
+            f"Unexpected pairing path '{safe_path}' from {peer_ip}.",
+            {"stage": "unknown_path", "path": safe_path, "ip": peer_ip},
         )
         return _http_json_response(404, "Not Found", {"error": "not found"})
 

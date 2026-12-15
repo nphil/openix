@@ -41,6 +41,12 @@ DEFAULT_CERT_RENEW_BEFORE_DAYS = 15
 CERT_CHECK_INTERVAL_S = 12 * 3600
 CERT_RETRY_INTERVAL_S = 15 * 60
 POWER_OUTAGE_BOOT_WINDOW_S = 20.0
+# A dropped purifier needs ~15 s for its RSA handshake alone; entities keep their last
+# state this long so reconnects (Wi-Fi blips, cert renewal, HA restart) never flap.
+RECONNECT_GRACE_S = 90.0
+SOCKET_CLOSE_TIMEOUT_S = 3.0
+BROKER_RESTART_RETRY_S = 60
+STATE_SAVE_DELAY_S = 10
 STATE_STORAGE_KEY = f"{DOMAIN}.device_states"
 STATE_STORAGE_VERSION = 1
 
@@ -63,10 +69,11 @@ ATTR_MCU_VER = "V02"
 
 MODE_AUTO = "auto"
 MODE_MANUAL = "manual"
+# Fixed speeds are the fan percentage (Low/Medium/High/Turbo = 25/50/75/100 %), so only
+# the two real modes are presets. HomeKit maps "auto" to its Auto/Manual target state.
 PRESET_AUTO = "auto"
 PRESET_SLEEP = "sleep"
-PRESET_MANUAL = "manual"
-PRESET_MODES = [PRESET_AUTO, PRESET_SLEEP, PRESET_MANUAL]
+PRESET_MODES = [PRESET_AUTO, PRESET_SLEEP]
 
 FAN_LOW = "low"
 FAN_MEDIUM = "medium"
@@ -96,5 +103,6 @@ AQI_CODE_TO_LEVEL: dict[str, str] = {
 
 # Dispatcher signals
 SIGNAL_DEVICE_NEW = f"{DOMAIN}_device_new"
+SIGNAL_DEVICE_REMOVED = f"{DOMAIN}_device_removed"
 SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
 SIGNAL_PAIRING_UPDATE = f"{DOMAIN}_pairing_update"

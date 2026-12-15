@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import sys
 import time
+import stat
+import types
 from pathlib import Path
 
 import pytest
@@ -19,9 +22,25 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "custom_components"))
 sys.path.insert(0, str(ROOT / "relay"))
 
-from openix.acme import CertProvisionError, b64u, build_rsa_csr, validate_c545_chain  # noqa: E402
-from openix.certs import _generate_local_device_ca, mint_purifier_credentials  # noqa: E402
-from server import SlidingWindowLimiter, derive_hostname, verify_signed_csr  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+from openix import certs as certs_mod  # noqa: E402
+from openix.acme import (  # noqa: E402
+    AwsAcmeClient,
+    CertProvisionError,
+    b64u,
+    build_rsa_csr,
+    request_relay_certificate,
+    validate_c545_chain,
+)
+from openix.certs import OpenixCertStore, _generate_local_device_ca, mint_purifier_credentials  # noqa: E402
+from server import (  # noqa: E402
+    SlidingWindowLimiter,
+    _client_ip,
+    _write_private_file,
+    create_app,
+    derive_hostname,
+    verify_signed_csr,
+)
 
 
 def _make_self_signed_cert(hostname: str, *, key_type: str = "rsa2048", key_encipherment: bool = True) -> tuple[str, str]:
@@ -155,3 +174,314 @@ def test_relay_rate_limiter() -> None:
     assert lim.allow("k1", now=101.0) is True
     assert lim.allow("k1", now=102.0) is False
     assert lim.allow("k1", now=111.0) is True
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: cert store concurrency, ACME persistence, relay input hardening
+# ---------------------------------------------------------------------------
+
+
+class _FakeResp:
+    def __init__(self, status: int, text: str = "") -> None:
+        self.status = status
+        self._text = text
+        self.headers: dict[str, str] = {}
+
+    async def text(self) -> str:
+        return self._text
+
+    async def json(self):
+        return json.loads(self._text)
+
+    async def __aenter__(self) -> "_FakeResp":
+        return self
+
+    async def __aexit__(self, *_exc) -> bool:
+        return False
+
+
+class _FakeSession:
+    """Serves queued responses to session.get()/post() in order."""
+
+    def __init__(self, *responses: _FakeResp) -> None:
+        self._queue = list(responses)
+
+    def get(self, *_args, **_kwargs) -> _FakeResp:
+        return self._queue.pop(0)
+
+    def post(self, *_args, **_kwargs) -> _FakeResp:
+        return self._queue.pop(0)
+
+
+class _MemoryStore:
+    def __init__(self, load_delay: float = 0.0) -> None:
+        self.data: dict | None = None
+        self.saves = 0
+        self.fail_next_save = False
+        self._load_delay = load_delay
+
+    async def async_load(self) -> dict | None:
+        if self._load_delay:
+            await asyncio.sleep(self._load_delay)
+        return self.data
+
+    async def async_save(self, data: dict) -> None:
+        if self.fail_next_save:
+            self.fail_next_save = False
+            raise OSError("disk full")
+        self.saves += 1
+        self.data = dict(data)
+
+
+def test_cert_store_concurrent_first_load_generates_a_single_ca(monkeypatch) -> None:
+    calls: list[int] = []
+    real = certs_mod._generate_local_device_ca
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(certs_mod, "_generate_local_device_ca", counting)
+
+    async def run() -> tuple[_MemoryStore, OpenixCertStore]:
+        store = _MemoryStore(load_delay=0.05)
+        certs = OpenixCertStore(store)
+        await asyncio.gather(*(certs.async_load() for _ in range(4)))
+        return store, certs
+
+    store, certs = asyncio.run(run())
+    # Two CAs would orphan every purifier paired against the discarded one.
+    assert len(calls) == 1
+    assert store.saves == 1
+    assert store.data["device_ca_cert_pem"] == certs._data["device_ca_cert_pem"]
+
+
+def test_cert_store_failed_first_save_is_not_treated_as_loaded() -> None:
+    async def run() -> None:
+        store = _MemoryStore()
+        store.fail_next_save = True
+        certs = OpenixCertStore(store)
+        with pytest.raises(OSError):
+            await certs.async_load()
+        assert certs._loaded is False  # never run on a CA that was not persisted
+        await certs.async_load()
+        assert certs._loaded is True
+        assert store.data["device_ca_key_pem"]
+
+    asyncio.run(run())
+
+
+def test_concurrent_renewals_never_overlap() -> None:
+    async def run() -> int:
+        certs = OpenixCertStore(_MemoryStore())
+        await certs.async_load()
+        active = peak = 0
+
+        async def fake_provision(_session, _url) -> None:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+
+        certs.async_provision_relay = fake_provision  # type: ignore[method-assign]
+        await asyncio.gather(
+            certs.async_renew_if_needed(None, force=True),
+            certs.async_renew_if_needed(None, force=True),
+        )
+        return peak
+
+    assert asyncio.run(run()) == 1
+
+
+def test_acme_account_is_saved_before_the_order_so_a_retry_reuses_it(monkeypatch) -> None:
+    registrations: list[str | None] = []
+
+    class FakeAcme:
+        def __init__(self, _session, _directory, _account_key, account_url=None, **_kw) -> None:
+            self.account_url = account_url
+
+        async def ensure_account(self, *, eab_kid=None, eab_hmac=None) -> str:
+            if not self.account_url:
+                registrations.append(eab_kid)
+                self.account_url = "https://acme.example/acct/1"
+            return self.account_url
+
+        async def issue_certificate(self, *_args, **_kwargs):
+            raise CertProvisionError("pending", error_code="acme_domain_pending")
+
+    monkeypatch.setattr(certs_mod, "AwsAcmeClient", FakeAcme)
+
+    async def run() -> _MemoryStore:
+        store = _MemoryStore()
+        certs = OpenixCertStore(store)
+        for extra in ({"eab_kid": "kid", "eab_hmac": "bWFj"}, {}):
+            with pytest.raises(CertProvisionError):
+                await certs.async_provision_aws_acme(
+                    None, "u-1.ox.example", "https://acme.example/dir", **extra
+                )
+        return store
+
+    store = asyncio.run(run())
+    # AWS EAB credentials are single-use: the retry must not need to register again.
+    assert registrations == ["kid"]
+    assert store.data["acme_account_url"] == "https://acme.example/acct/1"
+    assert store.data["acme_account_key_pem"]
+
+
+def test_acme_directory_and_eab_errors_are_clean_provision_errors() -> None:
+    key = certs_mod.generate_account_key()
+    not_a_directory = AwsAcmeClient(
+        _FakeSession(_FakeResp(200, '{"hello": "world"}')), "https://acme.example/dir", key
+    )
+    with pytest.raises(CertProvisionError) as exc:
+        asyncio.run(not_a_directory._get_directory())
+    assert exc.value.error_code == "acme_error"
+
+    directory = json.dumps({"newNonce": "n", "newAccount": "a", "newOrder": "o"})
+    bad_eab = AwsAcmeClient(_FakeSession(_FakeResp(200, directory)), "https://acme.example/dir", key)
+    with pytest.raises(CertProvisionError) as exc2:
+        asyncio.run(bad_eab.ensure_account(eab_kid="kid", eab_hmac="a"))  # not valid base64url
+    assert exc2.value.error_code == "acme_auth_failed"
+
+
+@pytest.mark.parametrize(
+    "hostname_body", ["[]", '{"base_domain": "ox.example"}', '{"hostname": "  "}']
+)
+def test_relay_client_rejects_malformed_hostname_response(hostname_body: str) -> None:
+    id_key = ed25519.Ed25519PrivateKey.generate()
+    srv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    session = _FakeSession(_FakeResp(200, hostname_body))
+    with pytest.raises(CertProvisionError) as exc:
+        asyncio.run(request_relay_certificate(session, "https://relay.example", id_key, srv_key))
+    assert exc.value.error_code == "relay_error"
+
+
+def test_relay_client_rejects_issue_response_without_chain() -> None:
+    id_key = ed25519.Ed25519PrivateKey.generate()
+    srv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    session = _FakeSession(
+        _FakeResp(200, '{"hostname": "u-abc123abc123.ox.example"}'),
+        _FakeResp(200, '{"ok": true}'),
+    )
+    with pytest.raises(CertProvisionError) as exc:
+        asyncio.run(request_relay_certificate(session, "https://relay.example", id_key, srv_key))
+    assert exc.value.error_code == "relay_error"
+
+
+def _relay_identity() -> tuple[ed25519.Ed25519PrivateKey, str]:
+    id_key = ed25519.Ed25519PrivateKey.generate()
+    raw_pub = id_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    return id_key, derive_hostname(raw_pub, "ox.15ch.uk")
+
+
+def _signed_issue(id_key: ed25519.Ed25519PrivateKey, csr: x509.CertificateSigningRequest) -> dict:
+    raw_pub = id_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    ts = int(time.time())
+    der = csr.public_bytes(serialization.Encoding.DER)
+    msg = f"openix-issue:{ts}:{hashlib.sha256(der).hexdigest()}".encode("ascii")
+    return {
+        "public_key_b64": b64u(raw_pub),
+        "timestamp": ts,
+        "csr_pem": csr.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+        "signature_b64": b64u(id_key.sign(msg)),
+    }
+
+
+def _csr(host: str, sans: list[x509.GeneralName], cns: list[str] | None = None):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn) for cn in (cns or [host])])
+    return (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(name)
+        .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [x509.RFC822Name("ops@example.com"), x509.UniformResourceIdentifier("https://example.com/")],
+)
+def test_relay_rejects_csr_with_extra_non_dns_san(extra: x509.GeneralName) -> None:
+    id_key, host = _relay_identity()
+    body = _signed_issue(id_key, _csr(host, [x509.DNSName(host), extra]))
+    with pytest.raises(ValueError, match="SAN must contain only"):
+        verify_signed_csr(**body, base_domain="ox.15ch.uk")
+
+
+def test_relay_rejects_csr_when_any_common_name_is_foreign() -> None:
+    id_key, host = _relay_identity()
+    body = _signed_issue(id_key, _csr(host, [x509.DNSName(host)], cns=[host, "evil.example.com"]))
+    with pytest.raises(ValueError, match="Common Name"):
+        verify_signed_csr(**body, base_domain="ox.15ch.uk")
+
+
+def test_relay_client_ip_ignores_client_supplied_forwarded_hops() -> None:
+    def req(remote: str, **headers: str) -> types.SimpleNamespace:
+        return types.SimpleNamespace(remote=remote, headers=headers)
+
+    trusted = {"127.0.0.1"}
+    # The proxy appended the real peer on the right; the left entry is attacker-chosen.
+    spoofed = req("127.0.0.1", **{"X-Forwarded-For": "6.6.6.6, 203.0.113.9"})
+    assert _client_ip(spoofed, trusted) == "203.0.113.9"
+    assert _client_ip(req("127.0.0.1", **{"CF-Connecting-IP": "203.0.113.9"}), trusted) == "203.0.113.9"
+    # A direct (untrusted) peer cannot pick its own identity with headers.
+    assert _client_ip(req("198.51.100.4", **{"X-Forwarded-For": "6.6.6.6"}), trusted) == "198.51.100.4"
+
+
+class _StubRelay:
+    """The slice of RelayState that the HTTP handlers use."""
+
+    base_domain = "ox.15ch.uk"
+    directory_url = "https://acme.invalid/directory"
+    trusted_proxies = {"127.0.0.1"}
+    _account_url = "https://acme.invalid/acct/1"
+
+    def __init__(self, issue_error: BaseException | None = None) -> None:
+        self.ip_limiter = SlidingWindowLimiter(max_events=100, window_s=60.0)
+        self.install_limiter = SlidingWindowLimiter(max_events=100, window_s=60.0)
+        self._issue_error = issue_error
+
+    async def startup(self, _app) -> None:
+        return None
+
+    async def shutdown(self, _app) -> None:
+        return None
+
+    async def issue(self, _hostname: str, _csr_der: bytes) -> dict:
+        assert self._issue_error is not None
+        raise self._issue_error
+
+
+async def _post_issue(relay: _StubRelay, payload: str) -> int:
+    async with TestClient(TestServer(create_app(relay))) as client:  # type: ignore[arg-type]
+        resp = await client.post(
+            "/v1/issue", data=payload, headers={"Content-Type": "application/json"}
+        )
+        return resp.status
+
+
+def test_relay_issue_rejects_non_finite_timestamp_with_400() -> None:
+    payload = '{"public_key_b64":"x","timestamp":1e999,"csr_pem":"x","signature_b64":"x"}'
+    assert asyncio.run(_post_issue(_StubRelay(), payload)) == 400
+
+
+def test_relay_issue_reports_acme_timeout_as_502() -> None:
+    id_key, host = _relay_identity()
+    body = _signed_issue(id_key, _csr(host, [x509.DNSName(host)]))
+    status = asyncio.run(_post_issue(_StubRelay(asyncio.TimeoutError()), json.dumps(body)))
+    assert status == 502
+
+
+def test_relay_private_files_are_0600_and_replaced_atomically(tmp_path: Path) -> None:
+    target = tmp_path / "account.key"
+    _write_private_file(target, "one")
+    _write_private_file(target, "two")
+    assert target.read_text(encoding="utf-8") == "two"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["account.key"]

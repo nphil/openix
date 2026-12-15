@@ -21,6 +21,8 @@
 
 const MAX_CLOCK_SKEW_S = 300;
 const MAX_CSR_BYTES = 16384;
+const MAX_BODY_BYTES = 32768; // same cap as the Python relay's client_max_size
+const ACME_FETCH_TIMEOUT_MS = 20000;
 const AMAZON_ROOT_CA_1_SHA256 =
   "8ecde6884f3d87b1125ba31ac3fcb13d7016de7f57cc904fe1cb97c6ae98196e";
 const AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256 =
@@ -103,7 +105,9 @@ function readAsn1(bytes, offset = 0) {
       throw new Error("Invalid ASN.1 length encoding");
     }
     len = 0;
-    for (let i = 0; i < numBytes; i++) len = (len << 8) | bytes[pos++];
+    // Multiply instead of shifting: `<< 8` wraps to a negative number once a 4-byte length
+    // reaches 2^31, which would slip past the truncation check below.
+    for (let i = 0; i < numBytes; i++) len = len * 256 + bytes[pos++];
   }
   if (pos + len > bytes.length) throw new Error("Truncated ASN.1 value");
   const start = offset;
@@ -441,7 +445,11 @@ function extractLeafValidity(fullchainPem) {
   }
 }
 
-export async function issueViaAcme(env, hostname, csrDer, fetchImpl = fetch) {
+export async function issueViaAcme(env, hostname, csrDer, rawFetch = fetch) {
+  // A stalled ACME server must fail this request promptly with a clear error instead of
+  // hanging until the platform kills the Worker (the caller's daily quota is already spent).
+  const fetchImpl = (url, init = {}) =>
+    rawFetch(url, { ...init, signal: AbortSignal.timeout(ACME_FETCH_TIMEOUT_MS) });
   const dirUrl = String(env.OPENIX_ACME_DIRECTORY || "").trim();
   const keyPem = String(env.OPENIX_ACME_ACCOUNT_KEY_PEM || "").trim();
   if (!dirUrl || !keyPem) {
@@ -603,6 +611,36 @@ function jsonResp(obj, status = 200) {
   });
 }
 
+class PayloadTooLarge extends Error {}
+
+/** Read and parse a JSON request body without ever buffering more than MAX_BODY_BYTES. */
+async function readJsonBody(request) {
+  const declared = Number(request.headers.get("Content-Length") || 0);
+  if (declared > MAX_BODY_BYTES) throw new PayloadTooLarge("Request body too large");
+  const chunks = [];
+  let total = 0;
+  if (request.body) {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel();
+        throw new PayloadTooLarge("Request body too large");
+      }
+      chunks.push(value);
+    }
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return JSON.parse(new TextDecoder().decode(all));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -630,11 +668,12 @@ export default {
     if (request.method === "POST" && url.pathname === "/v1/hostname") {
       let body;
       try {
-        body = await request.json();
+        body = await readJsonBody(request);
         const rawPub = b64uDecode(body.public_key_b64);
         const { hostname } = await deriveHostname(rawPub, baseDomain);
         return jsonResp({ hostname, base_domain: baseDomain });
       } catch (err) {
+        if (err instanceof PayloadTooLarge) return jsonResp({ error: err.message }, 413);
         return jsonResp({ error: `Invalid request: ${err.message}` }, 400);
       }
     }
@@ -653,10 +692,10 @@ export default {
 
       let verified;
       try {
-        const body = await request.json();
+        const body = await readJsonBody(request);
         verified = await verifySignedIssueRequest(body, baseDomain);
       } catch (err) {
-        return jsonResp({ error: err.message }, 400);
+        return jsonResp({ error: err.message }, err instanceof PayloadTooLarge ? 413 : 400);
       }
 
       if (!allowBucket(installBuckets, verified.installId, installMax, 86400_000)) {

@@ -262,6 +262,12 @@ async def request_relay_certificate(
             error_code="relay_unreachable",
         ) from err
 
+    if not isinstance(info, dict) or not str(info.get("hostname", "")).strip():
+        raise CertProvisionError(
+            f"Certificate relay at {base} returned an unexpected hostname response "
+            "(is this really an Openix relay URL?)",
+            error_code="relay_error",
+        )
     hostname = str(info["hostname"]).strip().lower()
     base_domain = str(info.get("base_domain", "")).strip().lower()
     if base_domain:
@@ -317,6 +323,11 @@ async def request_relay_certificate(
             error_code="relay_unreachable",
         ) from err
 
+    if not isinstance(data, dict) or not str(data.get("fullchain_pem", "")).strip():
+        raise CertProvisionError(
+            "Certificate relay response did not include a certificate chain.",
+            error_code="relay_error",
+        )
     fullchain_pem = str(data["fullchain_pem"]).strip() + "\n"
     not_before, not_after = validate_c545_chain(
         fullchain_pem,
@@ -421,7 +432,19 @@ class AwsAcmeClient:
                             f"ACME directory failed ({resp.status}): {text[:300]}",
                             error_code="acme_error",
                         )
-                    self._directory = await resp.json()
+                    directory = await resp.json()
+                    missing = [
+                        key
+                        for key in ("newNonce", "newAccount", "newOrder")
+                        if not isinstance(directory, dict) or key not in directory
+                    ]
+                    if missing:
+                        raise CertProvisionError(
+                            f"{self._directory_url} is not an ACME directory "
+                            f"(missing {', '.join(missing)}). Check the directory URL.",
+                            error_code="acme_error",
+                        )
+                    self._directory = directory
             except CertProvisionError:
                 raise
             except Exception as err:  # noqa: BLE001
@@ -502,9 +525,15 @@ class AwsAcmeClient:
         jwk, _ = _key_jwk(self._account_key)
         payload: dict[str, Any] = {"termsOfServiceAgreed": True}
         if eab_kid and eab_hmac:
-            payload["externalAccountBinding"] = _build_eab(
-                jwk, new_account_url, eab_kid, eab_hmac
-            )
+            try:
+                payload["externalAccountBinding"] = _build_eab(
+                    jwk, new_account_url, eab_kid, eab_hmac
+                )
+            except ValueError as err:
+                raise CertProvisionError(
+                    "The EAB HMAC key is not valid base64url text. Copy the value exactly as AWS shows it.",
+                    error_code="acme_auth_failed",
+                ) from err
         status, headers, raw = await self._post(new_account_url, payload, use_jwk=True)
         if status not in (200, 201):
             raise CertProvisionError(
@@ -561,9 +590,14 @@ class AwsAcmeClient:
             )
 
         if order.get("status") == "ready":
+            finalize_url = order.get("finalize")
+            if not finalize_url:
+                raise CertProvisionError(
+                    "AWS ACME order has no finalize URL.", error_code="acme_order_failed"
+                )
             csr = build_rsa_csr(server_key, host)
             csr_der = csr.public_bytes(serialization.Encoding.DER)
-            f_status, _, f_raw = await self._post(order["finalize"], {"csr": b64u(csr_der)})
+            f_status, _, f_raw = await self._post(finalize_url, {"csr": b64u(csr_der)})
             if f_status not in (200, 201):
                 raise CertProvisionError(
                     f"AWS ACME finalize failed ({f_status}): {f_raw.decode('utf-8', 'replace')[:350]}",

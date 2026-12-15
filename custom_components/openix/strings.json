@@ -66,13 +66,15 @@
       "cert_not_amazon_root": "Certificate does not chain to Amazon Root CA 1 (Let's Encrypt and self-signed certs are rejected by stock C545 firmware).",
       "cert_expired": "Certificate is already expired.",
       "cert_error": "Certificate setup failed. Check Home Assistant logs for details.",
+      "invalid_hostname": "Enter a full hostname such as openix.yourdomain.com (no https://, path or port).",
       "mqtt_port_busy": "The chosen MQTT port is already in use on Home Assistant. See the suggested free port above.",
       "auth_port_busy": "The chosen pairing port is already in use on Home Assistant. Pick another port.",
       "ports_identical": "The MQTT port and pairing port must be different numbers.",
       "dns_mismatch": "Local DNS does not resolve to Home Assistant yet. Check the detail above, or enable the split-DNS box if your IoT VLAN uses a separate resolver."
     },
     "abort": {
-      "already_configured": "Openix hub is already configured. Open Configure on the integration to pair purifiers or adjust settings."
+      "already_configured": "Openix hub is already configured. Open Configure on the integration to pair purifiers or adjust settings.",
+      "already_in_progress": "Openix setup is already open in another window. Finish or close it first."
     }
   },
   "options": {
@@ -86,11 +88,9 @@
         }
       },
       "pair_purifier": {
-        "title": "Guided Winix C545 Pairing Wizard",
-        "description": "**Status:** {status_summary}\n\n*Run this on any **Mac, Windows, or Linux computer with Wi-Fi** (nothing to install). Phone browsers cannot open raw TCP connections to the purifier's setup hotspot — keep this screen open on your phone to watch live progress!*\n\n**1. Save the helper while on home Wi-Fi:**\n- **Mac / Linux (Terminal):** `{mac_cmd}`\n- **Windows (PowerShell):** `{win_cmd}`\n*(Or open `{pair_url}` in a computer browser)*\n\n**2. Pair the purifier:**\n- Hold the **Wi-Fi** button on your C545 for 3 seconds until it blinks.\n- Join the `WINIX SMART` Wi-Fi network on your computer.\n- Run `python3 openix_pair.py` (Mac/Linux) or `powershell -ExecutionPolicy Bypass -File .\\openix_pair.ps1` (Windows).\n- Pick your 2.4 GHz home Wi-Fi, then reconnect your computer to home Wi-Fi.\n\n**Live Pairing Log:**\n```\n{pairing_log}\n```\nError detail: {error_detail}",
-        "data": {
-          "action": "Next step"
-        }
+        "title": "Pair a Winix C545",
+        "description": "Home Assistant could not open the pairing window.\n\nDetails: {error_detail}\n\nSelect Submit to try again.",
+        "data": {}
       },
       "hub_settings": {
         "title": "Hub Ports & Certificate Health",
@@ -133,6 +133,30 @@
           "manual_cert_pem": "Full Certificate Chain PEM",
           "manual_key_pem": "Private Key PEM"
         }
+      },
+      "name_purifier": {
+        "title": "Name your purifier",
+        "description": "Your purifier ({short_id}) is connected. Give it a name, and pick a room if you like. You can change both later.",
+        "data": {
+          "name": "Name",
+          "area": "Area (optional)"
+        }
+      },
+      "pair_next": {
+        "title": "Purifier added",
+        "description": "**{name}** is ready in Home Assistant. Pair another purifier, or finish.",
+        "menu_options": {
+          "pair_purifier": "Pair another purifier",
+          "pair_finish": "Finish"
+        }
+      },
+      "pairing_timed_out": {
+        "title": "No purifier connected",
+        "description": "The pairing window closed before a purifier connected. Nothing was changed.",
+        "menu_options": {
+          "pair_purifier": "Try again",
+          "pair_finish": "Close"
+        }
       }
     },
     "error": {
@@ -155,13 +179,19 @@
       "cert_hostname_mismatch": "Certificate SAN does not match hostname.",
       "cert_not_amazon_root": "Certificate does not chain to Amazon Root CA 1.",
       "cert_expired": "Certificate is expired.",
-      "cert_error": "Certificate operation failed."
+      "cert_error": "Certificate operation failed.",
+      "invalid_hostname": "Enter a full hostname such as openix.yourdomain.com (no https://, path or port).",
+      "pairing_failed": "Could not open the pairing window. See the error detail below and the Home Assistant log.",
+      "device_not_ready": "Home Assistant has not created the device yet. Select Submit again in a moment."
     },
     "abort": {
       "hub_not_running": "Openix hub is not running. Reload the integration first.",
       "pairing_complete": "Pairing window closed cleanly. Your connected purifiers remain online.",
       "settings_saved": "Openix settings updated.",
       "cert_updated": "Certificate updated and reloaded on the local mTLS broker."
+    },
+    "progress": {
+      "wait_for_purifier": "Waiting for your purifier. Use a Mac, Windows or Linux computer (a phone can't do this step).\n\n1. Paste one command into a terminal:\n   - Mac or Linux: `{mac_cmd}`\n   - Windows PowerShell: `{win_cmd}`\n2. When it asks, hold the purifier's Wi-Fi button for 3 seconds, then join the **WINIX SMART** Wi-Fi network.\n3. Pick your home Wi-Fi (press Enter if it is the one shown) and type its password.\n\nPrefer a page with copy buttons and a checklist? Open {pair_url} on that computer.\n\nThis screen moves on by itself when the purifier connects."
     }
   },
   "entity": {
@@ -171,8 +201,7 @@
           "preset_mode": {
             "state": {
               "auto": "Auto",
-              "sleep": "Sleep",
-              "manual": "Manual"
+              "sleep": "Sleep"
             }
           }
         }
