@@ -14,7 +14,9 @@ sys.path.insert(0, str(ROOT / "custom_components"))
 import types
 
 for mod_name in (
+    "homeassistant.exceptions",
     "homeassistant.helpers",
+    "homeassistant.helpers.device_registry",
     "homeassistant.helpers.aiohttp_client",
     "homeassistant.helpers.dispatcher",
     "homeassistant.helpers.storage",
@@ -24,6 +26,7 @@ for mod_name in (
         m.async_get_clientsession = lambda _h: None
         m.async_dispatcher_send = lambda *_a, **_kw: None
         m.Store = object
+        m.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
         sys.modules[mod_name] = m
 
 from openix.hub import (  # noqa: E402

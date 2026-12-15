@@ -53,6 +53,15 @@ MAX_CLOCK_SKEW_S = 300
 MAX_CSR_BYTES = 16384
 
 
+def _write_private_file(path: Path, text: str) -> None:
+    """Create a secret file with mode 0600 from the first byte and replace it atomically."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
 def derive_hostname(raw_pubkey: bytes, base_domain: str) -> str:
     """Deterministically bind a 32-byte Ed25519 public key to its subdomain."""
     if len(raw_pubkey) != 32:
@@ -119,14 +128,15 @@ def verify_signed_csr(
         raise ValueError("CSR must include a SubjectAlternativeName extension") from err
 
     dns_names = [n.lower() for n in san.get_values_for_type(x509.DNSName)]
-    ip_sans = san.get_values_for_type(x509.IPAddress)
-    if ip_sans or dns_names != [expected_host]:
+    # len(san) == 1 also rejects e-mail/URI/other SAN types that the Worker (hasNonDnsSan) and
+    # AWS-style issuers would not treat as the single allowed hostname.
+    if len(san) != 1 or dns_names != [expected_host]:
         raise ValueError(
             f"CSR SAN must contain only DNS:{expected_host} (got {dns_names})"
         )
 
     cns = csr.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
-    if cns and cns[0].value.lower() != expected_host:
+    if any(str(cn.value).lower() != expected_host for cn in cns):
         raise ValueError(f"CSR Common Name must match {expected_host}")
 
     install_id = hashlib.sha256(raw_pub).hexdigest()[:12]
@@ -206,8 +216,7 @@ class RelayState:
         if self.account_key_path.exists():
             return load_account_key_pem(self.account_key_path.read_text(encoding="ascii"))
         key = generate_account_key()
-        self.account_key_path.write_text(dump_account_key_pem(key), encoding="ascii")
-        os.chmod(self.account_key_path, 0o600)
+        _write_private_file(self.account_key_path, dump_account_key_pem(key))
         return key
 
     def _load_account_url(self) -> str | None:
@@ -222,11 +231,10 @@ class RelayState:
         return None
 
     def _save_account_url(self, account_url: str) -> None:
-        self.account_meta_path.write_text(
+        _write_private_file(
+            self.account_meta_path,
             json.dumps({"directory_url": self.directory_url, "account_url": account_url}),
-            encoding="utf-8",
         )
-        os.chmod(self.account_meta_path, 0o600)
 
     async def startup(self, _app: web.Application) -> None:
         self._session = aiohttp.ClientSession()
@@ -291,9 +299,15 @@ class RelayState:
 def _client_ip(request: web.Request, trusted_proxies: set[str]) -> str:
     remote = request.remote or "unknown"
     if remote in trusted_proxies:
-        forwarded = request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
+        cf_ip = request.headers.get("CF-Connecting-IP")
+        if cf_ip and cf_ip.strip():
+            return cf_ip.strip()
+        # X-Forwarded-For is client-appendable: the leftmost entry is whatever the caller
+        # claimed. Trust only the rightmost hop that is not one of our own proxies.
+        hops = [h.strip() for h in request.headers.get("X-Forwarded-For", "").split(",")]
+        for hop in reversed([h for h in hops if h]):
+            if hop not in trusted_proxies:
+                return hop
     return remote
 
 
@@ -343,7 +357,7 @@ def create_app(state: RelayState | None = None) -> web.Application:
                 signature_b64=str(body["signature_b64"]),
                 base_domain=relay.base_domain,
             )
-        except (KeyError, TypeError, ValueError) as err:
+        except (KeyError, TypeError, ValueError, OverflowError) as err:
             return web.json_response({"error": str(err)}, status=400)
 
         if not relay.install_limiter.allow(install_id):
@@ -357,6 +371,9 @@ def create_app(state: RelayState | None = None) -> web.Application:
         except AcmeError as err:
             _LOGGER.warning("Issuance failed for %s: %s", hostname, err)
             return web.json_response({"error": str(err)}, status=502)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("ACME server unreachable while issuing for %s: %s", hostname, err)
+            return web.json_response({"error": "ACME server unreachable or timed out"}, status=502)
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception("Unexpected issuance error for %s", hostname)
             return web.json_response({"error": "Internal issuance error"}, status=500)

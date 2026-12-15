@@ -36,6 +36,7 @@ send_attribute:
       required: true
       selector:
         entity:
+          integration: openix
           domain: fan
     attribute:
       name: Attribute key

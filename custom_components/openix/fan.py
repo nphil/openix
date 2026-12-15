@@ -16,10 +16,8 @@ from homeassistant.util.percentage import (
 from .const import (
     FAN_SLEEP,
     MODE_AUTO,
-    MODE_MANUAL,
     ORDERED_NAMED_FAN_SPEEDS,
     PRESET_AUTO,
-    PRESET_MANUAL,
     PRESET_MODES,
     PRESET_SLEEP,
 )
@@ -54,6 +52,7 @@ class OpenixPurifierFan(OpenixEntity, FanEntity):
     )
     _attr_speed_count = len(ORDERED_NAMED_FAN_SPEEDS)
     _attr_preset_modes = PRESET_MODES
+    _unrecorded_attributes = frozenset({"last_command_latency_ms"})
 
     def __init__(self, hub: OpenixHub, device_id: str) -> None:
         super().__init__(hub, device_id, "fan")
@@ -73,10 +72,9 @@ class OpenixPurifierFan(OpenixEntity, FanEntity):
         if not dev.state.power:
             return 0
         speed = dev.state.fan_speed
-        if speed == FAN_SLEEP:
-            return 10
         if speed in ORDERED_NAMED_FAN_SPEEDS:
             return ordered_list_item_to_percentage(ORDERED_NAMED_FAN_SPEEDS, speed)
+        # Sleep is a mode below the speed scale, not a point on it
         return None
 
     @property
@@ -88,7 +86,7 @@ class OpenixPurifierFan(OpenixEntity, FanEntity):
             return PRESET_SLEEP
         if dev.state.mode == MODE_AUTO:
             return PRESET_AUTO
-        return PRESET_MANUAL
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -129,15 +127,7 @@ class OpenixPurifierFan(OpenixEntity, FanEntity):
         await self.hub.async_set_fan_speed(self.device_id, named_speed)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        mode = preset_mode.lower()
-        dev = self.hub.devices.get(self.device_id)
-        if dev and not dev.state.power:
-            await self.hub.async_set_power(self.device_id, True)
-        if mode == PRESET_SLEEP:
+        if preset_mode == PRESET_SLEEP:
             await self.hub.async_set_fan_speed(self.device_id, FAN_SLEEP)
-        elif mode == PRESET_AUTO:
-            await self.hub.async_set_mode(self.device_id, MODE_AUTO)
-        elif mode == PRESET_MANUAL:
-            await self.hub.async_set_mode(self.device_id, MODE_MANUAL)
         else:
-            raise ValueError(f"Unsupported preset mode: {preset_mode!r}")
+            await self.hub.async_set_auto(self.device_id)

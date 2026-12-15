@@ -29,24 +29,43 @@ from .const import (
 if TYPE_CHECKING:
     from .hub import OpenixHub
 
+# Scripts and status must never be served from a browser/proxy cache (they embed live settings).
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def pair_commands(ha_base: str) -> tuple[str, str]:
+    """One copy-paste command per OS: download the helper to a temp file and run it.
+
+    A temp file (not a pipe) keeps the keyboard free for the helper's questions.
+    Returns (mac_linux_command, windows_powershell_command).
+    """
+    base = ha_base.rstrip("/")
+    mac = f'f="${{TMPDIR:-/tmp}}/openix_pair.py"; curl -fsSL {base}{PAIR_SCRIPT_PATH} -o "$f" && python3 "$f"'
+    win = (
+        f'$f="$env:TEMP\\openix_pair.ps1"; irm {base}{PAIR_PS1_PATH} -OutFile $f; '
+        "powershell -NoProfile -ExecutionPolicy Bypass -File $f"
+    )
+    return mac, win
+
 
 def render_pair_script(
     *,
     broker_host: str,
     auth_url: str,
     mqtt_port: int,
+    status_url: str = "",
 ) -> str:
     """Generate a zero-dependency Python 3 SoftAP provisioning script pre-filled for this HA."""
     return f'''#!/usr/bin/env python3
 """Openix Guided Winix C545 Pairer (pre-configured for your Home Assistant).
 
-Zero external dependencies — pure Python 3 standard library.
+Zero external dependencies - pure Python 3 standard library.
 Works on macOS, Windows, Linux, and Android Termux.
 
 Steps:
-  1. Hold the Wi-Fi button on your Winix C545 for 3 seconds until it blinks.
-  2. Connect this computer/phone to the "WINIX SMART" Wi-Fi network.
-  3. Run:  python3 openix_pair.py
+  1. Run:  python3 openix_pair.py
+  2. Hold the Wi-Fi button on your Winix C545 for 3 seconds until it blinks.
+  3. Join the "WINIX SMART" Wi-Fi network on this computer. The script waits for it.
 """
 
 import argparse
@@ -58,11 +77,18 @@ import socket
 import struct
 import subprocess
 import sys
+import time
+import json
+import ssl
+import urllib.request
 
 DEFAULT_BROKER_HOST = {broker_host!r}
 DEFAULT_AUTH_URL = {auth_url!r}
 DEFAULT_MQTT_PORT = {int(mqtt_port)}
+DEFAULT_STATUS_URL = {status_url!r}
 DEFAULT_CA_URL = "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem"
+HOTSPOT_WAIT_S = 300
+CONFIRM_WAIT_S = 90
 
 # ---------------------------------------------------------------------------
 # Pure-Python AES-128-ECB + PKCS7 (zero external dependencies)
@@ -181,11 +207,14 @@ def aes_ecb_decrypt_pkcs7(ciphertext, key):
 
 
 def normalize_mac(mac_str):
-    clean = mac_str.replace(":", "").replace("-", "").strip()
-    if len(clean) != 12:
-        raise ValueError(f"MAC must be 12 hex characters, got {{mac_str!r}}")
-    bytes.fromhex(clean)
+    clean = mac_str.replace(":", "").replace("-", "").replace(" ", "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{{12}}", clean):
+        raise ValueError(f"MAC must be 12 hex characters like 84:72:07:aa:bb:cc, got {{mac_str!r}}")
     return clean
+
+
+def fmt_mac(clean):
+    return ":".join(clean[i:i + 2] for i in range(0, 12, 2)).lower()
 
 
 def detect_softap_mac(host_ip):
@@ -236,24 +265,39 @@ def recv_exact(sock, n):
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
         if not chunk:
-            raise EOFError("Purifier closed connection unexpectedly")
+            raise ConnectionError("Purifier closed the connection unexpectedly")
         buf.extend(chunk)
     return bytes(buf)
 
 
 def recv_packet(sock):
     pkt_len = struct.unpack("<I", recv_exact(sock, 4))[0]
+    if pkt_len < 16 or pkt_len > 1048576:
+        raise ValueError("Unexpected reply from 192.168.43.1 (is this really the purifier's setup network?)")
     rest = recv_exact(sock, pkt_len)
     if rest[:4] != MAGIC:
         raise ValueError("Unexpected packet from purifier")
     return rest[4:6], rest[16:]
 
 
-def decrypt_response(enc_body, rkey, mac_str):
+def check_dp0101(plain):
+    """Reject garbage from decrypting with the wrong MAC (PKCS7 padding can pass by chance)."""
+    if len(plain) < 81:
+        raise ValueError("handshake reply too short")
+    for lo, hi in ((16, 48), (49, 65), (65, 81)):
+        text = plain[lo:hi].split(b"\\x00", 1)[0]
+        if any(c < 0x20 or c > 0x7E for c in text):
+            raise ValueError("handshake reply is not readable")
+
+
+def decrypt_response(enc_body, rkey, mac_str, validate=None):
     clean = normalize_mac(mac_str)
     for cand in (clean.lower().encode("ascii"), clean.upper().encode("ascii")):
         try:
-            return aes_ecb_decrypt_pkcs7(enc_body, derive_secret_key(rkey, cand)), cand
+            plain = aes_ecb_decrypt_pkcs7(enc_body, derive_secret_key(rkey, cand))
+            if validate is not None:
+                validate(plain)
+            return plain, cand
         except Exception:
             continue
     raise ValueError("Could not decrypt purifier response. Double-check the purifier MAC address.")
@@ -279,7 +323,7 @@ def parse_dp0301(plain):
         off += 4
         ssid = plain[off:off + slen].decode("utf-8", errors="replace")
         off += slen
-        bssid = plain[off:off + 6].hex(":")
+        bssid = ":".join("%02x" % b for b in plain[off:off + 6])
         off += 6
         rssi = struct.unpack_from("<h", plain, off)[0]
         off += 2
@@ -292,38 +336,237 @@ def parse_dp0301(plain):
     return aps
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Openix Guided Winix C545 Pairer")
-    ap.add_argument("--host", default="192.168.43.1")
-    ap.add_argument("--port", type=int, default=47000)
-    ap.add_argument("--mac", help="Purifier MAC (auto-detected if omitted)")
-    ap.add_argument("--broker-host", default=DEFAULT_BROKER_HOST)
-    ap.add_argument("--auth-url", default=DEFAULT_AUTH_URL)
-    ap.add_argument("--mqtt-port", type=int, default=DEFAULT_MQTT_PORT)
-    ap.add_argument("--region", type=int, default=1, help="1=US/TW, 2=EU")
-    ap.add_argument("--ssid", help="Home 2.4 GHz Wi-Fi name (interactive picker if omitted)")
-    ap.add_argument("--password", help="Home Wi-Fi password (prompted securely if omitted)")
-    args = ap.parse_args()
+def _cmd_output(cmd, timeout=3.0):
+    """Run a helper command; never raises and never hangs. Returns '' on any problem."""
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=timeout)
+        return out.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
 
+
+def _usable_ssid(name):
+    """Ignore empty, hidden/redacted and setup-hotspot names (newer macOS/Windows hide the name)."""
+    name = (name or "").strip()
+    low = name.lower()
+    if not name or low.startswith("winix smart") or "redacted" in low or low.startswith("you are not"):
+        return ""
+    if len(name.encode("utf-8")) > 32:
+        return ""
+    return name
+
+
+def detect_home_ssid():
+    """Best-effort name of the Wi-Fi this computer is on right now. Never raises; '' if unknown."""
+    try:
+        system = platform.system().lower()
+        found = ""
+        if system == "windows":
+            for line in _cmd_output(["netsh", "wlan", "show", "interfaces"]).splitlines():
+                m = re.match(r"^\\s*SSID\\s*:\\s*(.*)$", line)
+                if m and _usable_ssid(m.group(1)):
+                    found = m.group(1)
+                    break
+        elif system == "darwin":
+            dev = "en0"
+            ports = _cmd_output(["networksetup", "-listallhardwareports"])
+            m = re.search(r"Hardware Port: (?:Wi-Fi|AirPort)\\s*\\nDevice: (\\S+)", ports)
+            if m:
+                dev = m.group(1)
+            m = re.match(r"Current (?:Wi-Fi|AirPort) Network:\\s*(.+)", _cmd_output(["networksetup", "-getairportnetwork", dev]).strip())
+            if m and _usable_ssid(m.group(1)):
+                found = m.group(1)
+            else:
+                for line in _cmd_output(["ipconfig", "getsummary", dev]).splitlines():
+                    m = re.match(r"^\\s*SSID\\s*:\\s*(.*)$", line)
+                    if m and _usable_ssid(m.group(1)):
+                        found = m.group(1)
+                        break
+        else:
+            for line in _cmd_output(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"]).splitlines():
+                if line.startswith("yes:") and _usable_ssid(line[4:].replace("\\\\:", ":")):
+                    found = line[4:].replace("\\\\:", ":")
+                    break
+            if not found:
+                out = _cmd_output(["iwgetid", "-r"]).strip()
+                if _usable_ssid(out):
+                    found = out
+        return _usable_ssid(found)
+    except Exception:
+        return ""
+
+
+def fetch_status(url):
+    """Read Home Assistant's non-secret pairing status. None if it cannot be reached."""
+    try:
+        ctx = ssl._create_unverified_context() if url.lower().startswith("https") else None  # status only, nothing secret
+        with urllib.request.urlopen(url, timeout=4.0, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def connect_softap(args):
+    """Connect to the purifier's setup Wi-Fi, waiting for the user to join it unless --no-wait."""
+    patient = not args.no_wait and args.wait_seconds > 0
+    deadline = time.monotonic() + (args.wait_seconds if patient else 0)
+    announced = False
+    last_note = time.monotonic()
+    while True:
+        try:
+            return socket.create_connection((args.host, args.port), timeout=3.0 if patient else 10.0)
+        except OSError as err:
+            if not patient or time.monotonic() >= deadline:
+                print(f"\\n[ERROR] Could not reach purifier at {{args.host}}:{{args.port}} ({{err}}).")
+                print("  -> Make sure your computer is joined to the 'WINIX SMART' Wi-Fi network")
+                print("     (hold the purifier's Wi-Fi button 3 seconds until it blinks, then join it).")
+                print("  -> If two purifiers are blinking, switch the other one off: only one hotspot can be joined at a time.")
+                print("  -> Turn off mobile data / VPN if your computer routes traffic away from Wi-Fi.")
+                return None
+            if not announced:
+                announced = True
+                print("      1) Hold the purifier's Wi-Fi button for 3 seconds until its light blinks.")
+                print("      2) On this computer, join the Wi-Fi network whose name starts with 'WINIX SMART'.")
+                print("      Waiting for it (this continues by itself; press Ctrl-C to cancel)...")
+            elif time.monotonic() - last_note >= 30:
+                last_note = time.monotonic()
+                print("      ...still waiting for the 'WINIX SMART' Wi-Fi network.")
+            time.sleep(1.0)
+
+
+def prompt_manual_network():
+    print("\\n      Enter your network details manually (hidden network):")
+    while True:
+        ssid = input("      Wi-Fi name (SSID): ").rstrip("\\r\\n")
+        if ssid and len(ssid.encode("utf-8")) <= 32:
+            break
+        print("      The name must be 1-32 characters.")
+    while True:
+        raw = input("      Router MAC address / BSSID (e.g. a1:b2:c3:d4:e5:f6): ").strip()
+        try:
+            return {{"ssid": ssid, "bssid": fmt_mac(normalize_mac(raw))}}
+        except ValueError as err:
+            print(f"      {{err}}")
+
+
+def choose_network(args, unique, home_ssid=None):
+    if args.ssid:
+        chosen = next((a for a in unique if a["ssid"] == args.ssid), None)
+        if args.bssid:
+            return {{"ssid": args.ssid, "bssid": fmt_mac(normalize_mac(args.bssid))}}
+        if chosen:
+            return chosen
+        print(f"[ERROR] Wi-Fi network {{args.ssid!r}} was not found in the purifier's 2.4 GHz scan.")
+        if unique:
+            print("        Networks the purifier can see:", ", ".join(a["ssid"] for a in unique[:10]))
+        print("        -> The purifier only supports 2.4 GHz: make sure your router's 2.4 GHz band is on (not 5 GHz only).")
+        print("        -> Hidden network? Re-run with --bssid <router MAC address> to send it anyway.")
+        return None
+    shown = unique[:15]
+    if not shown:
+        print("      The purifier found no 2.4 GHz Wi-Fi networks nearby (hidden or 5 GHz only?).")
+        return prompt_manual_network()
+    default_item = next((a for a in unique if home_ssid and a["ssid"] == home_ssid), None)
+    if default_item is not None and default_item not in shown:
+        shown.append(default_item)
+    print("\\n      Select your home 2.4 GHz Wi-Fi network:")
+    for idx, item in enumerate(shown, 1):
+        mark = "   <- your current Wi-Fi" if item is default_item else ""
+        print(f"        {{idx:2d}}) {{item['ssid']}}  (ch {{item['channel']}}, {{item['rssi']}} dBm){{mark}}")
+    print("         0) My network is not listed (hidden, or 5 GHz only)")
+    prompt = f"\\n      Enter number (0-{{len(shown)}})"
+    if default_item is not None:
+        prompt += f', or press Enter to use "{{default_item["ssid"]}}"'
+    while True:
+        raw_pick = input(prompt + ": ").strip()
+        if raw_pick == "" and default_item is not None:
+            return default_item
+        if raw_pick == "0":
+            return prompt_manual_network()
+        if raw_pick.isdigit() and 1 <= int(raw_pick) <= len(shown):
+            return shown[int(raw_pick) - 1]
+        print(f"      Please enter a number between 0 and {{len(shown)}}.")
+
+
+def finish_pairing(args, baseline):
+    print("\\n[SUCCESS] Credentials sent!")
+    print("  -> The purifier now switches off its setup Wi-Fi. Your computer normally hops back to your")
+    print("     home Wi-Fi by itself; if it does not, join your home Wi-Fi again by hand.")
+    print("  -> The purifier's Wi-Fi light turns solid within about 20-35 seconds.")
+    if not args.status_url or args.confirm_seconds <= 0:
+        print("  -> Still blinking after a minute? Keep the Openix pairing window open in Home Assistant")
+        print(f"     and make sure your router resolves {{args.broker_host}} to Home Assistant.\\n")
+        return
+    print(f"\\nChecking with Home Assistant (up to {{args.confirm_seconds}} seconds)...")
+    deadline = time.monotonic() + args.confirm_seconds
+    reached = False
+    window_closed = False
+    try:
+        while True:
+            status = fetch_status(args.status_url)
+            if status is not None:
+                reached = True
+                try:
+                    count = int(status.get("newly_paired_count", 0) or 0)
+                except (TypeError, ValueError):
+                    count = 0
+                if count > (baseline or 0):
+                    print("\\n[DONE] Your purifier is connected to Home Assistant.")
+                    print("       Go back to the Home Assistant screen to name it.\\n")
+                    return
+                if status.get("active") is False:
+                    window_closed = True
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(3.0, max(0.0, deadline - time.monotonic())))
+    except KeyboardInterrupt:
+        print("\\nStopped waiting. Your purifier was set up; check the Home Assistant screen.\\n")
+        return
+    if not reached:
+        print("\\n[NOTE] This computer could not reach Home Assistant to check.")
+        print("       Look at the Home Assistant screen: it moves on by itself when the purifier connects.")
+    elif window_closed:
+        print("\\n[NOTE] The pairing window in Home Assistant has closed before the purifier showed up.")
+        print("       Open Configure -> Pair a New Purifier in Home Assistant, then run this helper again.")
+    else:
+        print("\\n[NOTE] The purifier has not shown up in Home Assistant yet. Check:")
+    print("  1. The purifier's Wi-Fi light is solid. If it still blinks, hold the Wi-Fi button 3 seconds and run this helper again.")
+    print("  2. This computer is back on your home Wi-Fi, and the Home Assistant pairing screen is still open.")
+    print(f"  3. Your router resolves {{args.broker_host}} to Home Assistant's address.\\n")
+
+
+def run(args):
     print("\\n=== Openix Guided Purifier Pairer ===")
     print(f"Target Home Assistant broker: {{args.broker_host}}:{{args.mqtt_port}}")
     print(f"Local setup endpoint:         {{args.auth_url}}\\n")
 
+    # Do this first: right now the computer is still on the home Wi-Fi.
+    home_ssid = args.home_ssid if args.home_ssid is not None else detect_home_ssid()
+    if home_ssid:
+        print(f"Home Wi-Fi detected: {{home_ssid!r}} (offered as the default choice below)\\n")
+    baseline = None
+    if args.status_url:
+        first = fetch_status(args.status_url)
+        if first is not None:
+            try:
+                baseline = int(first.get("newly_paired_count", 0) or 0)
+            except (TypeError, ValueError):
+                baseline = 0
+
     print(f"[1/5] Connecting to purifier at {{args.host}}:{{args.port}}...")
-    try:
-        sock = socket.create_connection((args.host, args.port), timeout=12.0)
-    except OSError as err:
-        print(f"\\n[ERROR] Could not reach purifier at {{args.host}}:{{args.port}} ({{err}}).")
-        print("  -> Make sure your computer/phone is joined to the 'WINIX SMART' Wi-Fi network.")
-        print("  -> On mobile devices, temporarily turn off mobile data if it redirects traffic.")
+    sock = connect_softap(args)
+    if sock is None:
         return 1
 
     try:
+        sock.settimeout(20.0)
         mac = args.mac or detect_softap_mac(args.host)
         if mac:
-            print(f"[2/5] Detected purifier MAC: {{mac}}")
+            print(f"[2/5] {{'Using' if args.mac else 'Detected'}} purifier MAC: {{mac}}")
         else:
-            print("[2/5] Could not auto-detect MAC from ARP table.")
+            print("[2/5] Could not auto-detect the purifier MAC from the ARP table.")
             mac = input("      Enter the purifier MAC (e.g. 84:72:07:xx:xx:xx): ").strip()
 
         rkey = os.urandom(4)
@@ -331,7 +574,17 @@ def main():
         body1 = b"\\x01" + rkey
         sock.sendall(struct.pack("<I", len(hdr1) + len(body1)) + hdr1 + body1)
         _, enc1 = recv_packet(sock)
-        plain1, mac_ascii = decrypt_response(enc1, rkey, mac)
+        attempts = 0
+        while True:
+            try:
+                plain1, mac_ascii = decrypt_response(enc1, rkey, mac, check_dp0101)
+                break
+            except ValueError as err:
+                attempts += 1
+                if args.mac or attempts >= 3:
+                    raise
+                print(f"      {{err}}")
+                mac = input("      Enter the purifier MAC (e.g. 84:72:07:xx:xx:xx): ").strip()
         info = parse_dp0101(plain1)
         print(f"      Handshake OK -> Model={{info['model'] or 'C545'}} WiFi={{info['wifi_ver']}} MCU={{info['mcu_ver']}}")
 
@@ -366,27 +619,12 @@ def main():
                 seen.add(ap_item["ssid"])
                 unique.append(ap_item)
 
-        chosen = None
-        if args.ssid:
-            chosen = next((a for a in unique if a["ssid"] == args.ssid), None)
-            if not chosen:
-                print(f"[ERROR] Wi-Fi network {{args.ssid!r}} not found in 2.4 GHz scan.")
-                print("        Available networks:", ", ".join(a["ssid"] for a in unique[:10]))
-                return 1
-        else:
-            if not unique:
-                print("[ERROR] Purifier found no 2.4 GHz Wi-Fi networks nearby.")
-                return 1
-            print("\\n      Select your home 2.4 GHz Wi-Fi network:")
-            shown = unique[:15]
-            for idx, item in enumerate(shown, 1):
-                print(f"        {{idx:2d}}) {{item['ssid']}}  (ch {{item['channel']}}, {{item['rssi']}} dBm)")
-            while True:
-                raw_pick = input(f"\\n      Enter number (1-{{len(shown)}}): ").strip()
-                if raw_pick.isdigit() and 1 <= int(raw_pick) <= len(shown):
-                    chosen = shown[int(raw_pick) - 1]
-                    break
-                print(f"      Please enter a number between 1 and {{len(shown)}}.")
+        chosen = choose_network(args, unique, home_ssid)
+        if chosen is None:
+            return 1
+        if len(chosen["ssid"].encode("utf-8")) > 32:
+            print("[ERROR] Wi-Fi names are at most 32 bytes long.")
+            return 1
 
         password = args.password
         if password is None:
@@ -403,14 +641,55 @@ def main():
         if not plain4 or plain4[0] != 0:
             print("[ERROR] Purifier rejected Wi-Fi credentials.")
             return 1
-
-        print("\\n[SUCCESS] Credentials sent!")
-        print("  -> Reconnect this computer/phone to your home Wi-Fi.")
-        print("  -> Within ~20-35 seconds, your purifier's Wi-Fi light will turn solid")
-        print("     and it will appear automatically in Home Assistant!\\n")
-        return 0
     finally:
         sock.close()
+
+    finish_pairing(args, baseline)
+    return 0
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")  # odd Wi-Fi names must never crash a legacy console
+        except Exception:
+            pass
+    ap = argparse.ArgumentParser(description="Openix Guided Winix C545 Pairer")
+    ap.add_argument("--host", default="192.168.43.1")
+    ap.add_argument("--port", type=int, default=47000)
+    ap.add_argument("--mac", help="Purifier MAC (auto-detected if omitted)")
+    ap.add_argument("--broker-host", default=DEFAULT_BROKER_HOST)
+    ap.add_argument("--auth-url", default=DEFAULT_AUTH_URL)
+    ap.add_argument("--mqtt-port", type=int, default=DEFAULT_MQTT_PORT)
+    ap.add_argument("--region", type=int, default=1, help="1=US/TW, 2=EU")
+    ap.add_argument("--ssid", help="Home 2.4 GHz Wi-Fi name (interactive picker if omitted)")
+    ap.add_argument("--bssid", help="Router MAC for a hidden --ssid that the purifier cannot see in its scan")
+    ap.add_argument("--password", help="Home Wi-Fi password (prompted securely if omitted)")
+    ap.add_argument("--home-ssid", help="Name of your home Wi-Fi, offered as the default choice (auto-detected if omitted)")
+    ap.add_argument("--no-wait", action="store_true", help="Fail at once if the purifier's setup Wi-Fi is not joined yet")
+    ap.add_argument("--wait-seconds", type=int, default=HOTSPOT_WAIT_S, help="How long to wait for the setup Wi-Fi (default 300)")
+    ap.add_argument("--status-url", default=DEFAULT_STATUS_URL, help="Home Assistant pairing status address (for the final check)")
+    ap.add_argument("--confirm-seconds", type=int, default=CONFIRM_WAIT_S, help="How long to wait for Home Assistant to see the purifier (default 90)")
+    args = ap.parse_args()
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        print("\\n[CANCELLED] Stopped before the purifier accepted Wi-Fi credentials.")
+        return 130
+    except EOFError:
+        print("\\n[ERROR] No input was available. Run this in an interactive terminal, or pass --ssid and --password.")
+        return 1
+    except socket.timeout:
+        print("\\n[ERROR] The purifier stopped answering.")
+        print("  -> Hold its Wi-Fi button 3 seconds until it blinks, re-join 'WINIX SMART', and run this helper again.")
+        return 1
+    except OSError as err:
+        print(f"\\n[ERROR] Lost contact with the purifier ({{err}}).")
+        print("  -> Stay joined to 'WINIX SMART' until you see [SUCCESS], then run this helper again.")
+        return 1
+    except ValueError as err:
+        print(f"\\n[ERROR] {{err}}")
+        return 1
 
 
 if __name__ == "__main__":
@@ -418,161 +697,340 @@ if __name__ == "__main__":
 '''
 
 
-def render_pair_ps1(
-    *,
-    broker_host: str,
-    auth_url: str,
-    mqtt_port: int,
-) -> str:
-    """Generate a zero-install Windows PowerShell SoftAP pairer using built-in .NET AES & TCP."""
-    safe_host = broker_host.replace("'", "''")
-    safe_auth = auth_url.replace("'", "''")
-    return f'''# Openix Guided Winix C545 Pairer for Windows (zero installs — built-in PowerShell/.NET)
+_PS1_TEMPLATE = r'''# Openix Guided Winix C545 Pairer for Windows (zero installs - built-in PowerShell/.NET)
 # Steps:
-#   1. Hold the Wi-Fi button on your Winix C545 for 3 seconds until it blinks.
-#   2. Connect this Windows PC to the "WINIX SMART" Wi-Fi network.
-#   3. Run:  powershell -ExecutionPolicy Bypass -File .\\openix_pair.ps1
+#   1. Run:  powershell -ExecutionPolicy Bypass -File .\openix_pair.ps1
+#   2. Hold the Wi-Fi button on your Winix C545 for 3 seconds until it blinks.
+#   3. Join the "WINIX SMART" Wi-Fi network on this PC. The script waits for it.
 
 param(
     [string]$SoftApHost = "192.168.43.1",
     [int]$SoftApPort = 47000,
     [string]$Mac = "",
-    [string]$BrokerHost = '{safe_host}',
-    [string]$AuthUrl = '{safe_auth}',
-    [int]$MqttPort = {int(mqtt_port)},
+    [string]$BrokerHost = '@@BROKER_HOST@@',
+    [string]$AuthUrl = '@@AUTH_URL@@',
+    [int]$MqttPort = @@MQTT_PORT@@,
     [int]$Region = 1,
     [string]$Ssid = "",
-    [string]$Password = ""
+    [string]$Bssid = "",
+    [string]$Password = "",
+    [string]$HomeSsid = "",
+    [switch]$NoWait,
+    [int]$WaitSeconds = 300,
+    [string]$StatusUrl = '@@STATUS_URL@@',
+    [int]$ConfirmSeconds = 90
 )
 
 $ErrorActionPreference = "Stop"
 $DefaultCaUrl = "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem"
 $Magic = [System.Text.Encoding]::ASCII.GetBytes("GEN2")
 
-function Normalize-Mac([string]$m) {{
-    $clean = ($m -replace "[:\\-\\s]", "").Trim()
-    if ($clean.Length -ne 12 -or $clean -notmatch "^[0-9a-fA-F]{{12}}$") {{
-        throw "MAC must be 12 hex characters (got '$m')"
-    }}
+function Normalize-Mac([string]$m) {
+    $clean = ($m -replace "[:\-\s]", "").Trim()
+    if ($clean.Length -ne 12 -or $clean -notmatch "^[0-9a-fA-F]{12}$") {
+        throw "MAC must be 12 hex characters like 84:72:07:aa:bb:cc (got '$m')"
+    }
     return $clean
-}}
+}
 
-function Detect-SoftApMac([string]$ip) {{
-    try {{
+function ConvertTo-BssidBytes([string]$m) {
+    $clean = Normalize-Mac $m
+    $b = New-Object byte[] 6
+    for ($i = 0; $i -lt 6; $i++) { $b[$i] = [Convert]::ToByte($clean.Substring($i * 2, 2), 16) }
+    return ,$b
+}
+
+function Detect-SoftApMac([string]$ip) {
+    try {
         $lines = & arp -a $ip 2>$null
-        foreach ($line in $lines) {{
-            if ($line -match "([0-9a-fA-F]{{2}}[-:]{{1}}){{5}}[0-9a-fA-F]{{2}}") {{
+        foreach ($line in $lines) {
+            if ($line -match "([0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}") {
                 return ($Matches[0] -replace "-", ":")
-            }}
-        }}
-    }} catch {{}}
+            }
+        }
+    } catch {}
     return ""
-}}
+}
 
-function Derive-SecretKey([byte[]]$r, [byte[]]$m) {{
-    return [byte[]]@(
+function Derive-SecretKey([byte[]]$r, [byte[]]$m) {
+    return ,[byte[]]@(
         $r[0], $m[0], $m[2], $m[4],
         $r[1], $m[6], $m[8], $m[10],
         $r[2], $m[1], $m[3], $m[5],
         $r[3], $m[7], $m[9], $m[11]
     )
-}}
+}
 
-function Invoke-AesEcb([byte[]]$data, [byte[]]$key, [bool]$encrypt) {{
+function Invoke-AesEcb([byte[]]$data, [byte[]]$key, [bool]$encrypt) {
     $aes = [System.Security.Cryptography.Aes]::Create()
     $aes.Mode = [System.Security.Cryptography.CipherMode]::ECB
     $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
     $aes.KeySize = 128
     $aes.Key = $key
-    try {{
-        $tx = if ($encrypt) {{ $aes.CreateEncryptor() }} else {{ $aes.CreateDecryptor() }}
-        try {{ return $tx.TransformFinalBlock($data, 0, $data.Length) }}
-        finally {{ $tx.Dispose() }}
-    }} finally {{
+    try {
+        $tx = if ($encrypt) { $aes.CreateEncryptor() } else { $aes.CreateDecryptor() }
+        try { return ,$tx.TransformFinalBlock($data, 0, $data.Length) }
+        finally { $tx.Dispose() }
+    } finally {
         $aes.Dispose()
-    }}
-}}
+    }
+}
 
-function Make-Header([byte]$hi, [byte]$lo) {{
+function Make-Header([byte]$hi, [byte]$lo) {
     $hdr = New-Object byte[] 16
     [Array]::Copy($Magic, 0, $hdr, 0, 4)
     $hdr[4] = $hi
     $hdr[5] = $lo
-    return $hdr
-}}
+    return ,$hdr
+}
 
-function Read-Exact($stream, [int]$n) {{
+function Read-Exact($stream, [int]$n) {
     $buf = New-Object byte[] $n
     $off = 0
-    while ($off -lt $n) {{
+    while ($off -lt $n) {
         $read = $stream.Read($buf, $off, $n - $off)
-        if ($read -le 0) {{ throw "Purifier closed connection unexpectedly." }}
+        if ($read -le 0) { throw "Purifier closed the connection unexpectedly." }
         $off += $read
-    }}
-    return $buf
-}}
+    }
+    return ,$buf
+}
 
-function Recv-Packet($stream) {{
+function Recv-Packet($stream) {
     $lenBytes = Read-Exact $stream 4
     $pktLen = [BitConverter]::ToUInt32($lenBytes, 0)
-    $rest = Read-Exact $stream $pktLen
-    if ([System.Text.Encoding]::ASCII.GetString($rest, 0, 4) -ne "GEN2") {{
+    if ($pktLen -lt 16 -or $pktLen -gt 1048576) {
+        throw "Unexpected reply from the setup address (is this really the purifier's setup network?)."
+    }
+    $rest = Read-Exact $stream ([int]$pktLen)
+    if ([System.Text.Encoding]::ASCII.GetString($rest, 0, 4) -ne "GEN2") {
         throw "Unexpected packet magic from purifier."
-    }}
+    }
     $encLen = $rest.Length - 16
     $enc = New-Object byte[] $encLen
     [Array]::Copy($rest, 16, $enc, 0, $encLen)
     return ,$enc
-}}
+}
 
-function Decrypt-Response([byte[]]$enc, [byte[]]$rkey, [string]$macStr) {{
+# Wrong-MAC decryption can pass PKCS7 padding by chance; real replies hold readable text.
+function Test-Handshake([byte[]]$plain) {
+    if ($plain.Length -lt 81) { throw "handshake reply too short" }
+    foreach ($r in @(@(16, 32), @(49, 16), @(65, 16))) {
+        for ($i = 0; $i -lt $r[1]; $i++) {
+            $c = $plain[$r[0] + $i]
+            if ($c -eq 0) { break }
+            if ($c -lt 32 -or $c -gt 126) { throw "handshake reply is not readable" }
+        }
+    }
+}
+
+function Decrypt-Response([byte[]]$enc, [byte[]]$rkey, [string]$macStr, [scriptblock]$validate = $null) {
     $clean = Normalize-Mac $macStr
-    foreach ($cand in @($clean.ToLower(), $clean.ToUpper())) {{
+    foreach ($cand in @($clean.ToLower(), $clean.ToUpper())) {
         $macBytes = [System.Text.Encoding]::ASCII.GetBytes($cand)
         $skey = Derive-SecretKey $rkey $macBytes
-        try {{
+        try {
             $plain = Invoke-AesEcb $enc $skey $false
-            return @{{ Plain = $plain; MacBytes = $macBytes; Key = $skey }}
-        }} catch {{}}
-    }}
+            if ($validate) { & $validate $plain }
+            return @{ Plain = $plain; MacBytes = $macBytes; Key = $skey }
+        } catch {}
+    }
     throw "Could not decrypt purifier response. Double-check the purifier MAC address."
-}}
+}
 
-function Pack-U16([int]$v) {{ return [BitConverter]::GetBytes([uint16]$v) }}
-function Pack-U32([int]$v) {{ return [BitConverter]::GetBytes([uint32]$v) }}
+function Pack-U16([int]$v) { return ,[BitConverter]::GetBytes([uint16]$v) }
+function Pack-U32([int]$v) { return ,[BitConverter]::GetBytes([uint32]$v) }
+
+function Read-ManualNetwork {
+    Write-Host "`n      Enter your network details manually (hidden network):"
+    while ($true) {
+        $s = Read-Host "      Wi-Fi name (SSID)"
+        if ($s -and [System.Text.Encoding]::UTF8.GetByteCount($s) -le 32) { break }
+        Write-Host "      The name must be 1-32 characters."
+    }
+    while ($true) {
+        $b = Read-Host "      Router MAC address / BSSID (e.g. a1:b2:c3:d4:e5:f6)"
+        try {
+            return [PSCustomObject]@{ Ssid = $s; BssidBytes = (ConvertTo-BssidBytes $b); Rssi = 0; Channel = 0 }
+        } catch {
+            Write-Host "      $($_.Exception.Message)"
+        }
+    }
+}
+
+function Invoke-Cmd3s([string]$file, [string]$arguments) {
+    # Run a helper command with a 3 second limit. Never throws; returns "" on any problem.
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $file
+        $psi.Arguments = $arguments
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $null = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(3000)) {
+            try { $p.Kill() } catch {}
+            return ""
+        }
+        if ($outTask.Wait(1000)) { return [string]$outTask.Result }
+    } catch {}
+    return ""
+}
+
+# Ignore empty, hidden/redacted and setup-hotspot names (Windows 11 24H2 can hide the name).
+function Get-UsableSsid([string]$name) {
+    $name = "$name".Trim()
+    if (-not $name) { return "" }
+    if ($name -like "winix smart*" -or $name -like "*redacted*") { return "" }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($name) -gt 32) { return "" }
+    return $name
+}
+
+# Best-effort name of the Wi-Fi this PC is on right now. Never throws; "" if unknown.
+function Get-HomeSsid {
+    try {
+        foreach ($line in ((Invoke-Cmd3s "netsh" "wlan show interfaces") -split "\r?\n")) {
+            if ($line -match '^\s*SSID\s*:\s*(.*)$') {
+                $n = Get-UsableSsid $Matches[1]
+                if ($n) { return $n }
+            }
+        }
+    } catch {}
+    return ""
+}
+
+# Home Assistant's non-secret pairing status; $null if it cannot be reached.
+function Get-PairStatus([string]$url) {
+    try { return Invoke-RestMethod -Uri $url -TimeoutSec 4 -UseBasicParsing } catch { return $null }
+}
+
+function Get-PairCount($st) {
+    try {
+        if ($st -and $st.PSObject.Properties['newly_paired_count']) { return [int]$st.newly_paired_count }
+    } catch {}
+    return 0
+}
+
+# Connect to the purifier's setup Wi-Fi, waiting for the user to join it unless -NoWait.
+function Connect-SoftAp {
+    $patient = (-not $NoWait) -and ($WaitSeconds -gt 0)
+    $deadline = [DateTime]::UtcNow.AddSeconds($(if ($patient) { $WaitSeconds } else { 0 }))
+    $announced = $false
+    $lastNote = [DateTime]::UtcNow
+    while ($true) {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $why = ""
+        try {
+            $ar = $c.BeginConnect($SoftApHost, $SoftApPort, $null, $null)
+            if ($ar.AsyncWaitHandle.WaitOne($(if ($patient) { 3000 } else { 10000 }), $false)) {
+                $c.EndConnect($ar)
+                return $c
+            }
+            $why = "timed out"
+        } catch {
+            $why = $_.Exception.Message
+        }
+        $c.Close()
+        if ((-not $patient) -or [DateTime]::UtcNow -ge $deadline) {
+            Write-Host "`n[ERROR] Could not reach purifier at $SoftApHost`:$SoftApPort ($why)." -ForegroundColor Red
+            Write-Host "  -> Make sure this Windows PC is connected to the 'WINIX SMART' Wi-Fi network"
+            Write-Host "     (hold the purifier's Wi-Fi button 3 seconds until it blinks, then join it)."
+            Write-Host "  -> If two purifiers are blinking, switch the other one off: only one hotspot can be joined at a time."
+            return $null
+        }
+        if (-not $announced) {
+            $announced = $true
+            Write-Host "      1) Hold the purifier's Wi-Fi button for 3 seconds until its light blinks."
+            Write-Host "      2) On this PC, join the Wi-Fi network whose name starts with 'WINIX SMART'."
+            Write-Host "      Waiting for it (this continues by itself; press Ctrl-C to cancel)..."
+        } elseif (([DateTime]::UtcNow - $lastNote).TotalSeconds -ge 30) {
+            $lastNote = [DateTime]::UtcNow
+            Write-Host "      ...still waiting for the 'WINIX SMART' Wi-Fi network."
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Finish-Pairing([int]$baseline) {
+    Write-Host "`n[SUCCESS] Credentials sent!" -ForegroundColor Green
+    Write-Host "  -> The purifier now switches off its setup Wi-Fi. Your PC normally hops back to your"
+    Write-Host "     home Wi-Fi by itself; if it does not, join your home Wi-Fi again by hand."
+    Write-Host "  -> The purifier's Wi-Fi light turns solid within about 20-35 seconds."
+    if ((-not $StatusUrl) -or $ConfirmSeconds -le 0) {
+        Write-Host "  -> Still blinking after a minute? Keep the Openix pairing window open in Home Assistant"
+        Write-Host "     and make sure your router resolves $BrokerHost to Home Assistant.`n"
+        return
+    }
+    Write-Host "`nChecking with Home Assistant (up to $ConfirmSeconds seconds)..."
+    $deadline = [DateTime]::UtcNow.AddSeconds($ConfirmSeconds)
+    $reached = $false
+    $closed = $false
+    while ($true) {
+        $st = Get-PairStatus $StatusUrl
+        if ($st) {
+            $reached = $true
+            if ((Get-PairCount $st) -gt $baseline) {
+                Write-Host "`n[DONE] Your purifier is connected to Home Assistant." -ForegroundColor Green
+                Write-Host "       Go back to the Home Assistant screen to name it.`n"
+                return
+            }
+            if ($st.PSObject.Properties['active'] -and $st.active -eq $false) { $closed = $true; break }
+        }
+        $left = ($deadline - [DateTime]::UtcNow).TotalSeconds
+        if ($left -le 0) { break }
+        Start-Sleep -Seconds ([int][Math]::Min(3, [Math]::Ceiling($left)))
+    }
+    if (-not $reached) {
+        Write-Host "`n[NOTE] This PC could not reach Home Assistant to check."
+        Write-Host "       Look at the Home Assistant screen: it moves on by itself when the purifier connects."
+    } elseif ($closed) {
+        Write-Host "`n[NOTE] The pairing window in Home Assistant has closed before the purifier showed up."
+        Write-Host "       Open Configure -> Pair a New Purifier in Home Assistant, then run this helper again."
+    } else {
+        Write-Host "`n[NOTE] The purifier has not shown up in Home Assistant yet. Check:"
+    }
+    Write-Host "  1. The purifier's Wi-Fi light is solid. If it still blinks, hold the Wi-Fi button 3 seconds and run this helper again."
+    Write-Host "  2. This PC is back on your home Wi-Fi, and the Home Assistant pairing screen is still open."
+    Write-Host "  3. Your router resolves $BrokerHost to Home Assistant's address.`n"
+}
 
 Write-Host "`n=== Openix Guided Purifier Pairer (Windows) ===" -ForegroundColor Cyan
 Write-Host "Target Home Assistant broker: $BrokerHost`:$MqttPort"
 Write-Host "Local setup endpoint:         $AuthUrl`n"
 
+# Do this first: right now the PC is still on the home Wi-Fi.
+$homeName = ""
+if ($PSBoundParameters.ContainsKey('HomeSsid')) { $homeName = $HomeSsid } else { $homeName = Get-HomeSsid }
+if ($homeName) { Write-Host "Home Wi-Fi detected: '$homeName' (offered as the default choice below)`n" }
+$baseline = 0
+if ($StatusUrl) {
+    $first = Get-PairStatus $StatusUrl
+    if ($first) { $baseline = Get-PairCount $first }
+}
+
 Write-Host "[1/5] Connecting to purifier at $SoftApHost`:$SoftApPort..."
-$client = New-Object System.Net.Sockets.TcpClient
-try {{
-    $ar = $client.BeginConnect($SoftApHost, $SoftApPort, $null, $null)
-    if (-not $ar.AsyncWaitHandle.WaitOne(12000, $false)) {{
-        throw "Timed out connecting to $SoftApHost`:$SoftApPort."
-    }}
-    $client.EndConnect($ar)
-}} catch {{
-    Write-Host "`n[ERROR] Could not reach purifier at $SoftApHost`:$SoftApPort ($($_.Exception.Message))." -ForegroundColor Red
-    Write-Host "  -> Make sure this Windows PC is connected to the 'WINIX SMART' Wi-Fi network."
-    exit 1
-}}
+$client = Connect-SoftAp
+if (-not $client) { exit 1 }
 
-try {{
+try {
     $stream = $client.GetStream()
-    $stream.ReadTimeout = 15000
-    $stream.WriteTimeout = 15000
+    $stream.ReadTimeout = 20000
+    $stream.WriteTimeout = 20000
 
-    if (-not $Mac) {{ $Mac = Detect-SoftApMac $SoftApHost }}
-    if ($Mac) {{
-        Write-Host "[2/5] Detected purifier MAC: $Mac"
-    }} else {{
-        $Mac = (Read-Host "[2/5] Enter the purifier MAC (e.g. 84:72:07:xx:xx:xx)").Trim()
-    }}
+    $macGiven = [bool]$Mac
+    if (-not $Mac) { $Mac = Detect-SoftApMac $SoftApHost }
+    if ($Mac) {
+        Write-Host "[2/5] $(if ($macGiven) { 'Using' } else { 'Detected' }) purifier MAC: $Mac"
+    } else {
+        Write-Host "[2/5] Could not auto-detect the purifier MAC from the ARP table."
+        $Mac = (Read-Host "      Enter the purifier MAC (e.g. 84:72:07:xx:xx:xx)").Trim()
+    }
 
     $rkey = New-Object byte[] 4
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rkey)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($rkey) } finally { $rng.Dispose() }
 
     # DP0100 -> DP0101
     $hdr1 = Make-Header 0 1
@@ -580,23 +1038,34 @@ try {{
     $pkt1 = (Pack-U32 ($hdr1.Length + $body1.Length)) + $hdr1 + $body1
     $stream.Write($pkt1, 0, $pkt1.Length)
     $enc1 = Recv-Packet $stream
-    $res1 = Decrypt-Response $enc1 $rkey $Mac
+    $res1 = $null
+    $attempts = 0
+    while (-not $res1) {
+        try {
+            $res1 = Decrypt-Response $enc1 $rkey $Mac ${function:Test-Handshake}
+        } catch {
+            $attempts++
+            if ($macGiven -or $attempts -ge 3) { throw }
+            Write-Host "      $($_.Exception.Message)"
+            $Mac = (Read-Host "      Enter the purifier MAC (e.g. 84:72:07:xx:xx:xx)").Trim()
+        }
+    }
     $skey = $res1.Key
     $model = ([System.Text.Encoding]::UTF8.GetString($res1.Plain, 16, 32).Split([char]0)[0]).Trim()
     $wifiVer = ([System.Text.Encoding]::UTF8.GetString($res1.Plain, 65, 16).Split([char]0)[0]).Trim()
-    Write-Host "      Handshake OK -> Model=$(if ($model) {{$model}} else {{'C545'}}) WiFi=$wifiVer"
+    Write-Host "      Handshake OK -> Model=$(if ($model) { $model } else { 'C545' }) WiFi=$wifiVer"
 
     # DP0200 -> DP0201
     Write-Host "[3/5] Sending Home Assistant local endpoints (DP0200)..."
     $hdr2 = Make-Header 0 2
     $ms2 = New-Object System.IO.MemoryStream
     $b2 = Pack-U16 4; $ms2.Write($b2, 0, 2)
-    foreach ($u in @($DefaultCaUrl, "", $AuthUrl, $BrokerHost)) {{
+    foreach ($u in @($DefaultCaUrl, "", $AuthUrl, $BrokerHost)) {
         $ub = [System.Text.Encoding]::UTF8.GetBytes($u)
         $ul = Pack-U16 $ub.Length
         $ms2.Write($ul, 0, 2)
-        if ($ub.Length -gt 0) {{ $ms2.Write($ub, 0, $ub.Length) }}
-    }}
+        if ($ub.Length -gt 0) { $ms2.Write($ub, 0, $ub.Length) }
+    }
     $mp = Pack-U16 $MqttPort; $ms2.Write($mp, 0, 2)
     $ms2.WriteByte([byte]($Region -band 0xFF))
     $plain2Tx = $ms2.ToArray()
@@ -605,9 +1074,9 @@ try {{
     $stream.Write($pkt2, 0, $pkt2.Length)
     $enc2Rx = Recv-Packet $stream
     $plain2Rx = (Decrypt-Response $enc2Rx $rkey $Mac).Plain
-    if ($plain2Rx.Length -lt 1 -or $plain2Rx[0] -ne 0) {{
+    if ($plain2Rx.Length -lt 1 -or $plain2Rx[0] -ne 0) {
         throw "Purifier rejected local endpoint configuration."
-    }}
+    }
     Write-Host "      Local endpoints accepted."
 
     # DP0300 -> DP0301
@@ -620,8 +1089,8 @@ try {{
     $total = [BitConverter]::ToUInt16($plain3, 0)
     $off = 2
     $aps = @()
-    for ($i = 0; $i -lt $total; $i++) {{
-        if ($off + 4 -gt $plain3.Length) {{ break }}
+    for ($i = 0; $i -lt $total; $i++) {
+        if ($off + 4 -gt $plain3.Length) { break }
         $slen = [BitConverter]::ToUInt16($plain3, $off + 2)
         $off += 4
         $apSsid = [System.Text.Encoding]::UTF8.GetString($plain3, $off, $slen)
@@ -632,48 +1101,74 @@ try {{
         $rssi = [BitConverter]::ToInt16($plain3, $off); $off += 2
         $ch = [BitConverter]::ToUInt16($plain3, $off); $off += 2
         $off += 1
-        if ($apSsid) {{
-            $aps += [PSCustomObject]@{{ Ssid = $apSsid; BssidBytes = $bssidBytes; Rssi = $rssi; Channel = $ch }}
-        }}
-    }}
+        if ($apSsid) {
+            $aps += [PSCustomObject]@{ Ssid = $apSsid; BssidBytes = $bssidBytes; Rssi = $rssi; Channel = $ch }
+        }
+    }
     $unique = @()
-    $seen = @{{}}
-    foreach ($ap in ($aps | Sort-Object -Property Rssi -Descending)) {{
-        if (-not $seen.ContainsKey($ap.Ssid)) {{
-            $seen[$ap.Ssid] = $true
-            $unique += $ap
-        }}
-    }}
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($ap in ($aps | Sort-Object -Property Rssi -Descending)) {
+        if ($seen.Add($ap.Ssid)) { $unique += $ap }
+    }
 
     $chosen = $null
-    if ($Ssid) {{
-        $chosen = $unique | Where-Object {{ $_.Ssid -eq $Ssid }} | Select-Object -First 1
-        if (-not $chosen) {{ throw "Wi-Fi network '$Ssid' not found in 2.4 GHz scan." }}
-    }} else {{
-        if ($unique.Count -eq 0) {{ throw "Purifier found no 2.4 GHz Wi-Fi networks." }}
-        $shown = $unique | Select-Object -First 15
-        Write-Host "`n      Select your home 2.4 GHz Wi-Fi network:"
-        for ($idx = 0; $idx -lt $shown.Count; $idx++) {{
-            $it = $shown[$idx]
-            Write-Host ("        {{0,2}}) {{1}}  (ch {{2}}, {{3}} dBm)" -f ($idx + 1), $it.Ssid, $it.Channel, $it.Rssi)
-        }}
-        while (-not $chosen) {{
-            $rawPick = (Read-Host "`n      Enter number (1-$($shown.Count))").Trim()
-            $num = 0
-            if ([int]::TryParse($rawPick, [ref]$num) -and $num -ge 1 -and $num -le $shown.Count) {{
-                $chosen = $shown[$num - 1]
-            }} else {{
-                Write-Host "      Please enter a number between 1 and $($shown.Count)."
-            }}
-        }}
-    }}
+    if ($Ssid) {
+        if ($Bssid) {
+            $chosen = [PSCustomObject]@{ Ssid = $Ssid; BssidBytes = (ConvertTo-BssidBytes $Bssid) }
+        } else {
+            $chosen = $unique | Where-Object { $_.Ssid -ceq $Ssid } | Select-Object -First 1
+        }
+        if (-not $chosen) {
+            $visible = (@($unique | Select-Object -First 10) | ForEach-Object { $_.Ssid }) -join ", "
+            throw ("Wi-Fi network '$Ssid' was not found in the purifier's 2.4 GHz scan. Networks the purifier can see: $visible`n" +
+                "  -> The purifier only supports 2.4 GHz: make sure your router's 2.4 GHz band is on (not 5 GHz only).`n" +
+                "  -> Hidden network? Re-run with -Bssid <router MAC address> to send it anyway.")
+        }
+    } else {
+        $shown = @($unique | Select-Object -First 15)
+        if ($shown.Count -eq 0) {
+            Write-Host "      The purifier found no 2.4 GHz Wi-Fi networks nearby (hidden or 5 GHz only?)."
+            $chosen = Read-ManualNetwork
+        } else {
+            $defaultItem = $null
+            if ($homeName) { $defaultItem = $unique | Where-Object { $_.Ssid -ceq $homeName } | Select-Object -First 1 }
+            if ($defaultItem -and -not ($shown | Where-Object { $_.Ssid -ceq $defaultItem.Ssid })) {
+                $shown = @($shown) + @($defaultItem)
+            }
+            Write-Host "`n      Select your home 2.4 GHz Wi-Fi network:"
+            for ($idx = 0; $idx -lt $shown.Count; $idx++) {
+                $it = $shown[$idx]
+                $mark = if ($defaultItem -and $it.Ssid -ceq $defaultItem.Ssid) { "   <- your current Wi-Fi" } else { "" }
+                Write-Host ("        {0,2}) {1}  (ch {2}, {3} dBm){4}" -f ($idx + 1), $it.Ssid, $it.Channel, $it.Rssi, $mark)
+            }
+            Write-Host "         0) My network is not listed (hidden, or 5 GHz only)"
+            $prompt = "`n      Enter number (0-$($shown.Count))"
+            if ($defaultItem) { $prompt += ', or press Enter to use "' + $defaultItem.Ssid + '"' }
+            while (-not $chosen) {
+                $rawPick = (Read-Host $prompt).Trim()
+                $num = 0
+                if ($rawPick -eq "" -and $defaultItem) {
+                    $chosen = $defaultItem
+                } elseif ($rawPick -eq "0") {
+                    $chosen = Read-ManualNetwork
+                } elseif ([int]::TryParse($rawPick, [ref]$num) -and $num -ge 1 -and $num -le $shown.Count) {
+                    $chosen = $shown[$num - 1]
+                } else {
+                    Write-Host "      Please enter a number between 0 and $($shown.Count)."
+                }
+            }
+        }
+    }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($chosen.Ssid) -gt 32) {
+        throw "Wi-Fi names are at most 32 bytes long."
+    }
 
-    if (-not $Password) {{
+    if (-not $Password) {
         $sec = Read-Host "      Wi-Fi password for '$($chosen.Ssid)'" -AsSecureString
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-        try {{ $Password = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }}
-        finally {{ [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }}
-    }}
+        try { $Password = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+    }
 
     # DP0400 -> DP0401
     Write-Host "[5/5] Sending Wi-Fi credentials for '$($chosen.Ssid)'..."
@@ -686,18 +1181,43 @@ try {{
     $stream.Write($pkt4, 0, $pkt4.Length)
     $enc4Rx = Recv-Packet $stream
     $plain4Rx = (Decrypt-Response $enc4Rx $rkey $Mac).Plain
-    if ($plain4Rx.Length -lt 1 -or $plain4Rx[0] -ne 0) {{
+    if ($plain4Rx.Length -lt 1 -or $plain4Rx[0] -ne 0) {
         throw "Purifier rejected Wi-Fi credentials."
-    }}
+    }
 
-    Write-Host "`n[SUCCESS] Credentials sent!" -ForegroundColor Green
-    Write-Host "  -> Reconnect this PC to your home Wi-Fi."
-    Write-Host "  -> Within ~20-35 seconds, your purifier's Wi-Fi light will turn solid"
-    Write-Host "     and it will appear automatically in Home Assistant!`n"
-}} finally {{
+} catch {
+    Write-Host "`n[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    if ($_.Exception -is [System.IO.IOException]) {
+        Write-Host "  -> Hold the purifier's Wi-Fi button 3 seconds until it blinks, re-join 'WINIX SMART', and run this helper again."
+    }
+    exit 1
+} finally {
     $client.Close()
-}}
+}
+
+Finish-Pairing $baseline
 '''
+
+
+def _ps_single_quoted(value: str) -> str:
+    """Escape for a PowerShell single-quoted literal (PowerShell also treats typographic quotes as quotes)."""
+    return "".join(c * 2 if c in "'\u2018\u2019\u201a\u201b" else c for c in value)
+
+
+def render_pair_ps1(
+    *,
+    broker_host: str,
+    auth_url: str,
+    mqtt_port: int,
+    status_url: str = "",
+) -> str:
+    """Generate a zero-install Windows PowerShell SoftAP pairer using built-in .NET AES & TCP."""
+    return (
+        _PS1_TEMPLATE.replace("@@BROKER_HOST@@", _ps_single_quoted(broker_host))
+        .replace("@@AUTH_URL@@", _ps_single_quoted(auth_url))
+        .replace("@@STATUS_URL@@", _ps_single_quoted(status_url))
+        .replace("@@MQTT_PORT@@", str(int(mqtt_port)))
+    )
 
 
 def _get_active_hub(hass: HomeAssistant) -> OpenixHub | None:
@@ -730,11 +1250,12 @@ class OpenixPairPs1View(HomeAssistantView):
             broker_host=hub.cert_store.broker_host,
             auth_url=hub.auth_url,
             mqtt_port=hub.mqtt_port,
+            status_url=f"{request.scheme}://{request.host}{PAIR_STATUS_PATH}",
         )
         return web.Response(
             text=script,
             content_type="text/plain",
-            headers={"Content-Disposition": 'attachment; filename="openix_pair.ps1"'},
+            headers={**_NO_STORE, "Content-Disposition": 'attachment; filename="openix_pair.ps1"'},
         )
 
 
@@ -764,11 +1285,12 @@ class OpenixPairScriptView(HomeAssistantView):
             broker_host=hub.cert_store.broker_host,
             auth_url=hub.auth_url,
             mqtt_port=hub.mqtt_port,
+            status_url=f"{request.scheme}://{request.host}{PAIR_STATUS_PATH}",
         )
         return web.Response(
             text=script,
             content_type="text/x-python",
-            headers={"Content-Disposition": 'attachment; filename="openix_pair.py"'},
+            headers={**_NO_STORE, "Content-Disposition": 'attachment; filename="openix_pair.py"'},
         )
 
 
@@ -785,7 +1307,10 @@ class OpenixPairStatusView(HomeAssistantView):
         if hub is None:
             return web.json_response({"active": False, "error": "Openix hub not running"}, status=503)
         if not hub.pairing_active:
-            return web.json_response({"active": False, "remaining_s": 0, "events": [], "connected_count": len(hub.devices)})
+            return web.json_response(
+                {"active": False, "remaining_s": 0, "events": [], "connected_count": len(hub.devices)},
+                headers=_NO_STORE,
+            )
         snap = hub.get_pairing_snapshot()
         return web.json_response(
             {
@@ -794,10 +1319,16 @@ class OpenixPairStatusView(HomeAssistantView):
                 "newly_paired_count": len(snap["newly_paired"]),
                 "connected_count": len(snap["connected_devices"]),
                 "events": [
-                    {"time": e["time"], "level": e["level"], "message": e["message"]}
+                    {
+                        "time": e["time"],
+                        "level": e["level"],
+                        "message": e["message"],
+                        "stage": (e.get("meta") or {}).get("stage", ""),
+                    }
                     for e in snap["events"]
                 ],
-            }
+            },
+            headers=_NO_STORE,
         )
 
 
@@ -820,11 +1351,9 @@ class OpenixPairPageView(HomeAssistantView):
                 content_type="text/plain",
             )
 
-        ha_port = getattr(hub.hass.http, "server_port", 8123) or 8123
-        port_suffix = "" if ha_port == 80 else f":{ha_port}"
-        ha_base = (hub.hass.config.internal_url or f"http://homeassistant.local{port_suffix}").rstrip("/")
-        py_url = f"{ha_base}{PAIR_SCRIPT_PATH}"
-        ps1_url = f"{ha_base}{PAIR_PS1_PATH}"
+        # Use the address the visitor reached us on, so the copy-paste commands work on their LAN.
+        ha_base = f"{request.scheme}://{request.host}"
+        mac_cmd, win_cmd = pair_commands(ha_base)
         broker_host = html.escape(hub.cert_store.broker_host or "(not configured)")
         mqtt_port = hub.mqtt_port
         auth_url = html.escape(hub.auth_url)
@@ -834,11 +1363,17 @@ class OpenixPairPageView(HomeAssistantView):
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Openix — Guided Purifier Pairing</title>
+<title>Openix - Pair a Winix C545</title>
 <style>
   :root {{
-    --bg: #0f1419; --card: #171e26; --border: rgba(255,255,255,0.09);
+    --bg: #0f1419; --card: #171e26; --border: rgba(255,255,255,0.09); --code: #0b1015;
     --text: #eef2f6; --muted: #8b9bb0; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --bg: #f3f5f8; --card: #ffffff; --border: rgba(15,23,42,0.12); --code: #eef1f5;
+      --text: #1b1f27; --muted: #5f6b7a; --accent: #0284c7; --ok: #15803d; --warn: #b45309; --err: #dc2626;
+    }}
   }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -856,56 +1391,87 @@ class OpenixPairPageView(HomeAssistantView):
   ol {{ padding-left: 20px; margin: 12px 0; }}
   li {{ margin-bottom: 10px; }}
   code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }}
-  pre {{ background: #0b1015; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow-x: auto; margin: 6px 0 12px; }}
+  pre {{ background: var(--code); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow-x: auto; margin: 6px 0 12px; white-space: pre-wrap; word-break: break-all; }}
+  .cmd-head {{ display: flex; justify-content: space-between; align-items: center; margin-top: 14px; }}
+  button.copy {{ background: var(--accent); color: #ffffff; border: 0; border-radius: 8px; padding: 8px 16px; min-height: 36px; font-weight: 600; cursor: pointer; }}
+  .check {{ display: flex; gap: 10px; align-items: center; margin: 8px 0; color: var(--muted); }}
+  .check::before {{ content: "\\25CB"; font-size: 18px; }}
+  .check.done {{ color: var(--ok); }}
+  .check.done::before {{ content: "\\2713"; }}
   .log {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
-         background: #0b1015; border: 1px solid var(--border); border-radius: 10px; padding: 12px;
-         max-height: 240px; overflow-y: auto; }}
+         background: var(--code); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+         max-height: 240px; overflow-y: auto; margin-top: 10px; }}
   .log-row {{ margin: 4px 0; }}
   .log-error {{ color: var(--err); }}
   .log-warning {{ color: var(--warn); }}
-  .log-info {{ color: #cbd5e1; }}
+  .log-info {{ color: var(--text); }}
   .meta {{ color: var(--muted); font-size: 12px; margin-top: 8px; }}
+  summary {{ cursor: pointer; color: var(--muted); font-size: 13px; }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>Openix — Pair a Winix C545</h1>
-    <p class="sub">100% local setup. Zero Winix app, zero Winix account, zero cloud.</p>
-    <div id="status-pill" class="pill idle"><span class="dot"></span><span id="status-text">Checking pairing window...</span></div>
-    <div class="notice"><strong>Using a phone?</strong> Keep this page open to watch live progress, and run the 1-line command below on any <strong>Mac, Windows, or Linux computer with Wi-Fi</strong> (nothing to install). Phone browsers cannot open raw TCP connections to the purifier's setup hotspot.</div>
-    <p class="meta">Broker: <code>{broker_host}:{mqtt_port}</code> &middot; Auth: <code>{auth_url}</code></p>
+    <h1>Pair a Winix C545</h1>
+    <p class="sub">Everything stays on your network. No Winix app, no Winix account, no cloud.</p>
+    <div id="status-pill" class="pill idle"><span class="dot"></span><span id="status-text">Checking the pairing window...</span></div>
+    <div class="notice"><strong>On a phone?</strong> Keep this page open to watch progress, and run the command on a Mac, Windows or Linux computer with Wi-Fi. Nothing to install. A phone browser cannot talk to the purifier's setup Wi-Fi.</div>
   </div>
 
   <div class="card">
-    <h2>1. Save the helper while on your home Wi-Fi (nothing to install)</h2>
-    <strong>Mac / Linux (Terminal):</strong>
-    <pre>curl -fsSL {html.escape(py_url)} -o openix_pair.py</pre>
-    <strong>Windows (PowerShell — no Python needed):</strong>
-    <pre>irm {html.escape(ps1_url)} -OutFile openix_pair.ps1</pre>
-
-    <h2>2. Connect your computer to the purifier &amp; run it</h2>
+    <h2>1. Copy one command and paste it into a terminal</h2>
+    <p class="sub">Do this while your computer is still on your home Wi-Fi. The command waits for you, so you can switch Wi-Fi after it starts.</p>
+    <div class="cmd-head"><strong>Mac or Linux (Terminal)</strong><button class="copy" type="button" onclick="copyCmd('cmd-mac', this)">Copy</button></div>
+    <pre id="cmd-mac">{html.escape(mac_cmd)}</pre>
+    <div class="cmd-head"><strong>Windows (PowerShell)</strong><button class="copy" type="button" onclick="copyCmd('cmd-win', this)">Copy</button></div>
+    <pre id="cmd-win">{html.escape(win_cmd)}</pre>
+    <h2>2. Follow what the command says</h2>
     <ol>
-      <li>Hold the <strong>Wi-Fi</strong> button on your Winix C545 for <strong>3 seconds</strong> until the light blinks.</li>
-      <li>Join the <code>WINIX SMART</code> Wi-Fi network on your computer.</li>
-      <li>Run the helper and pick your 2.4 GHz home Wi-Fi from the numbered list:
-        <pre># Mac / Linux:
-python3 openix_pair.py
-
-# Windows PowerShell:
-powershell -ExecutionPolicy Bypass -File .\\openix_pair.ps1</pre>
-      </li>
-      <li>Reconnect your computer to home Wi-Fi — your purifier will turn solid and appear in Home Assistant automatically within ~30 seconds!</li>
+      <li>Hold the purifier's <strong>Wi-Fi</strong> button for 3 seconds, until its light blinks.</li>
+      <li>On your computer, join the Wi-Fi network whose name starts with <code>WINIX SMART</code>.</li>
+      <li>Pick your home Wi-Fi (press Enter if it is the one offered) and type its password.</li>
     </ol>
   </div>
 
   <div class="card">
-    <strong>Live Pairing Log</strong>
-    <div id="log" class="log" style="margin-top:10px;">Waiting for events...</div>
+    <h2>Progress</h2>
+    <div id="c-cert" class="check">The purifier asked Home Assistant for its certificate</div>
+    <div id="c-conn" class="check">The purifier is connected</div>
+    <p id="done-note" class="sub" style="display:none">All done. Go back to Home Assistant to name your purifier.</p>
     <div id="devices" class="meta"></div>
+  </div>
+
+  <div class="card">
+    <h2>Stuck?</h2>
+    <ul>
+      <li>No blinking light: hold the purifier's Wi-Fi button for 3 seconds.</li>
+      <li>The command cannot find the purifier: join the <code>WINIX SMART</code> network first, and turn off any VPN.</li>
+      <li>The light keeps blinking after the command says done: check that your router points <code>{broker_host}</code> at Home Assistant.</li>
+    </ul>
+    <details><summary>Show the technical log</summary><div id="log" class="log">Waiting for events...</div></details>
+    <p class="meta">Broker: <code>{broker_host}:{mqtt_port}</code> &middot; Setup address: <code>{auth_url}</code></p>
   </div>
 </div>
 <script>
+function fallbackCopy(text, done) {{
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try {{ document.execCommand("copy"); done(); }} catch (e) {{}}
+  document.body.removeChild(ta);
+}}
+function copyCmd(id, btn) {{
+  const text = document.getElementById(id).textContent;
+  const done = () => {{ const old = btn.textContent; btn.textContent = "Copied"; setTimeout(() => {{ btn.textContent = old; }}, 1500); }};
+  if (navigator.clipboard && window.isSecureContext) {{
+    navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+  }} else {{
+    fallbackCopy(text, done);
+  }}
+}}
+function setCheck(id, ok) {{
+  document.getElementById(id).className = ok ? "check done" : "check";
+}}
 async function poll() {{
   try {{
     const r = await fetch("{PAIR_STATUS_PATH}", {{ cache: "no-store" }});
@@ -917,12 +1483,18 @@ async function poll() {{
       txt.textContent = `Pairing window open (${{d.remaining_s}}s left)`;
     }} else {{
       pill.className = "pill idle";
-      txt.textContent = "Pairing window closed — open Openix -> Configure -> Pair a New Purifier in HA";
+      txt.textContent = "Pairing window closed. In Home Assistant, open Openix, choose Configure, then Pair a new purifier.";
     }}
+    const events = d.events || [];
+    const stages = new Set(events.map(e => e.stage));
+    const paired = (d.newly_paired_count || 0) > 0;
+    setCheck("c-cert", paired || stages.has("cert_issued") || stages.has("token"));
+    setCheck("c-conn", paired || stages.has("mqtt_connected"));
+    document.getElementById("done-note").style.display = paired ? "block" : "none";
     const log = document.getElementById("log");
-    if (d.events && d.events.length) {{
+    if (events.length) {{
       log.textContent = "";
-      for (const e of d.events) {{
+      for (const e of events) {{
         const row = document.createElement("div");
         row.className = "log-row log-" + (e.level === "error" || e.level === "warning" ? e.level : "info");
         row.textContent = `[${{e.time}}] ${{e.message}}`;
@@ -941,4 +1513,4 @@ setInterval(poll, 2000);
 </script>
 </body>
 </html>"""
-        return web.Response(text=page, content_type="text/html")
+        return web.Response(text=page, content_type="text/html", headers=_NO_STORE)

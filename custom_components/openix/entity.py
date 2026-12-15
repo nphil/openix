@@ -11,7 +11,12 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, SIGNAL_DEVICE_NEW, SIGNAL_DEVICE_UPDATE
+from .const import (
+    DOMAIN,
+    SIGNAL_DEVICE_NEW,
+    SIGNAL_DEVICE_REMOVED,
+    SIGNAL_DEVICE_UPDATE,
+)
 from .hub import OpenixHub
 from .mqtt_server import OpenixDevice
 
@@ -33,9 +38,9 @@ class OpenixEntity(Entity):
 
     @property
     def available(self) -> bool:
-        """Available whenever the purifier holds an active mTLS session."""
+        """Available while connected, and through the short reconnect grace period."""
         dev = self.hub.devices.get(self.device_id)
-        return bool(dev and dev.connected)
+        return bool(dev and dev.reachable)
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -46,18 +51,13 @@ class OpenixEntity(Entity):
             if dev and dev.mac_hint
             else set()
         )
-        sw_parts: list[str] = []
-        if dev and dev.state.wifi_version:
-            sw_parts.append(f"WiFi {dev.state.wifi_version}")
-        if dev and dev.state.mcu_version:
-            sw_parts.append(f"MCU {dev.state.mcu_version}")
         return DeviceInfo(
             identifiers={(DOMAIN, self.device_id)},
             connections=connections,
             manufacturer="Winix",
             model="C545",
             name=f"Winix C545 {short}",
-            sw_version=" / ".join(sw_parts) if sw_parts else None,
+            sw_version=dev.sw_version if dev else None,
         )
 
     async def async_added_to_hass(self) -> None:
@@ -94,6 +94,13 @@ def register_platform_devices(
     for device_id in list(hub.devices):
         _add_for_device(device_id)
 
+    @callback
+    def _forget_device(device_id: str) -> None:
+        added.discard(device_id)
+
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_DEVICE_NEW, _add_for_device)
+    )
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, SIGNAL_DEVICE_REMOVED, _forget_device)
     )

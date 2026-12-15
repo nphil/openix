@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -14,8 +16,11 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
+    AreaSelector,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -47,18 +52,62 @@ from .const import (
     DEFAULT_RELAY_URL,
     DOMAIN,
     PAIR_PAGE_PATH,
-    PAIR_PS1_PATH,
-    PAIR_SCRIPT_PATH,
 )
 from .hub import (
+    DnsCheckResult,
     OpenixHub,
     async_check_dns,
     check_port_available,
     detect_local_ipv4,
     pick_free_port,
 )
+from .provisioning import pair_commands
 
 _LOGGER = logging.getLogger(__name__)
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{4,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _clean_host(raw: Any) -> str:
+    """Normalize a pasted hostname: drop scheme, path, credentials, port and trailing dot."""
+    host = str(raw).strip().lower()
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", host)
+    host = re.split(r"[/?#]", host, maxsplit=1)[0]
+    host = host.rsplit("@", 1)[-1]
+    host = re.sub(r":\d+$", "", host)
+    return host.rstrip(".")
+
+
+def _host_error(host: str) -> tuple[str, str] | None:
+    if _HOSTNAME_RE.match(host):
+        return None
+    return (
+        "invalid_hostname",
+        "Enter a full hostname such as openix.yourdomain.com (no https://, path or port).",
+    )
+
+
+def _ha_ip(hass: HomeAssistant) -> str:
+    """Home Assistant's LAN IPv4 as chosen by HA's own network setup, else a best guess."""
+    ip = getattr(getattr(hass.config, "api", None), "local_ip", None)
+    if isinstance(ip, str) and ip and ":" not in ip and not ip.startswith("127."):
+        return ip
+    return detect_local_ipv4()
+
+
+def _ha_base_url(hass: HomeAssistant) -> str:
+    """URL a computer on the LAN can use to reach Home Assistant (honours Internal URL)."""
+    try:
+        return get_url(
+            hass, allow_external=False, allow_cloud=False, allow_ip=True, prefer_external=False
+        ).rstrip("/")
+    except NoURLAvailableError:
+        port = getattr(hass.http, "server_port", 8123) or 8123
+        scheme = "https" if getattr(hass.http, "ssl_certificate", None) else "http"
+        default_port = 443 if scheme == "https" else 80
+        return f"{scheme}://{_ha_ip(hass)}" + ("" if port == default_port else f":{port}")
 
 
 def _mode_selector() -> SelectSelector:
@@ -102,6 +151,7 @@ def _format_cert_error(err: CertProvisionError) -> tuple[str, str]:
         "cert_hostname_mismatch",
         "cert_not_amazon_root",
         "cert_expired",
+        "invalid_hostname",
     }
     key = err.error_code if err.error_code in known else "cert_error"
     return key, str(err)
@@ -111,7 +161,7 @@ async def _get_cert_store(hass: HomeAssistant) -> OpenixCertStore:
     hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
     if hub is not None:
         return hub.cert_store
-    store = OpenixCertStore(Store(hass, STORAGE_VERSION, STORAGE_KEY))
+    store = OpenixCertStore(Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True))
     await store.async_load()
     return store
 
@@ -240,7 +290,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
         detail = ""
 
         if user_input is not None:
-            host = str(user_input[CONF_BROKER_HOST]).strip().lower()
+            host = _clean_host(user_input[CONF_BROKER_HOST])
             directory = str(user_input[CONF_ACME_DIRECTORY]).strip()
             eab_kid = str(user_input.get(CONF_ACME_EAB_KID, "")).strip() or None
             eab_hmac = str(user_input.get(CONF_ACME_EAB_HMAC, "")).strip() or None
@@ -249,7 +299,9 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             self._broker_host = host
             self._acme_directory = directory
 
-            port_err, port_detail = _validate_ports(self._mqtt_port, self._auth_port)
+            port_err, port_detail = _host_error(host) or _validate_ports(
+                self._mqtt_port, self._auth_port
+            )
             if port_err:
                 errors["base"] = port_err
                 detail = port_detail
@@ -301,14 +353,16 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
         detail = ""
 
         if user_input is not None:
-            host = str(user_input[CONF_BROKER_HOST]).strip().lower()
+            host = _clean_host(user_input[CONF_BROKER_HOST])
             cert_pem = str(user_input[CONF_MANUAL_CERT_PEM]).strip()
             key_pem = str(user_input[CONF_MANUAL_KEY_PEM]).strip()
             self._mqtt_port = int(user_input.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
             self._auth_port = int(user_input.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
             self._broker_host = host
 
-            port_err, port_detail = _validate_ports(self._mqtt_port, self._auth_port)
+            port_err, port_detail = _host_error(host) or _validate_ports(
+                self._mqtt_port, self._auth_port
+            )
             if port_err:
                 errors["base"] = port_err
                 detail = port_detail
@@ -357,7 +411,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
         Avoids querying DNS on the initial render so hassio_dns does not cache a negative
         NXDOMAIN before the user has had a chance to add the router record.
         """
-        ha_ip = detect_local_ipv4()
+        ha_ip = _ha_ip(self.hass)
         errors: dict[str, str] = {}
         dns_status = (
             "Add the record above in your router first, then tap Submit to verify it live."
@@ -365,7 +419,17 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             skip_dns = bool(user_input.get("skip_dns_check", False))
-            dns = await async_check_dns(self._broker_host, expected_ip=ha_ip)
+            try:
+                dns = await async_check_dns(self._broker_host, expected_ip=ha_ip)
+            except Exception as err:  # noqa: BLE001  (a malformed DNS reply must not crash the wizard)
+                _LOGGER.warning("Openix DNS check failed for %s: %s", self._broker_host, err)
+                dns = DnsCheckResult(
+                    hostname=self._broker_host,
+                    resolved_ips=[],
+                    expected_ip=ha_ip,
+                    matches_ha=False,
+                    error=str(err),
+                )
             if dns.matches_ha or skip_dns:
                 return self.async_create_entry(
                     title=f"Openix ({self._broker_host})",
@@ -414,7 +478,12 @@ class OpenixOptionsFlow(OptionsFlow):
     """Guided Purifier Pairing Wizard, Hub Settings, and Domain/Cert Switcher."""
 
     def __init__(self) -> None:
-        self._pairing_error: str = ""
+        self._wait_task: asyncio.Task[str | None] | None = None
+        self._handled: list[str] = []  # device ids already named in this wizard run
+        self._device_id: str | None = None
+        self._last_name = ""
+        self._name_retry = False
+        self._pairing_opened = False
 
     def _get_hub(self) -> OpenixHub | None:
         return self.hass.data.get(DOMAIN, {}).get("active_hub")
@@ -428,86 +497,167 @@ class OpenixOptionsFlow(OptionsFlow):
             menu_options=["pair_purifier", "hub_settings", "change_cert_mode"],
         )
 
+    # -- Pairing wizard ---------------------------------------------------------------------
+    #
+    #   pair_purifier  (progress, moves on by itself)  -> name_purifier -> pair_next (menu)
+    #        ^  (or an error form if the window cannot open)      |            |-> pair_purifier
+    #        |                                                    |            `-> pair_finish
+    #        `-- pairing_timed_out (menu: try again / close) <----'
+
+    @callback
+    def async_remove(self) -> None:
+        """Flow dismissed or finished: stop waiting and close the pairing window."""
+        if self._wait_task is not None:
+            self._wait_task.cancel()
+            self._wait_task = None
+        hub = self._get_hub()
+        if self._pairing_opened and hub is not None and hub.pairing_active:
+            self.hass.async_create_task(hub.async_stop_pairing())
+
+    def _progress_placeholders(self) -> dict[str, str]:
+        ha_base = _ha_base_url(self.hass)
+        mac_cmd, win_cmd = pair_commands(ha_base)
+        return {"pair_url": f"{ha_base}{PAIR_PAGE_PATH}", "mac_cmd": mac_cmd, "win_cmd": win_cmd}
+
     async def async_step_pair_purifier(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Guided Purifier Onboarding Wizard with live status & error diagnostics."""
+        """Open (or extend) the pairing window and show progress until a purifier pairs."""
         hub = self._get_hub()
         if hub is None:
             return self.async_abort(reason="hub_not_running")
 
+        if self._wait_task is None:
+            error = ""
+            error_detail = ""
+            try:
+                await hub.async_start_pairing()  # opens the window, or extends a running one
+                self._pairing_opened = True
+            except OSError as err:
+                error, error_detail = "auth_port_busy", str(err)
+            except Exception as err:  # noqa: BLE001
+                error, error_detail = "pairing_failed", str(err)
+                _LOGGER.exception("Could not open the Openix pairing window")
+            if error:
+                return self.async_show_form(
+                    step_id="pair_purifier",
+                    data_schema=vol.Schema({}),
+                    errors={"base": error},
+                    description_placeholders={"error_detail": error_detail or "None"},
+                )
+            # A background task: a dialog left open must not hold up Home Assistant's shutdown
+            self._wait_task = self.hass.async_create_background_task(
+                hub.async_wait_for_pairing(tuple(self._handled)),
+                "openix_wait_for_pairing",
+            )
+
+        if not self._wait_task.done():
+            return self.async_show_progress(
+                step_id="pair_purifier",
+                progress_action="wait_for_purifier",
+                progress_task=self._wait_task,
+                description_placeholders=self._progress_placeholders(),
+            )
+
+        task, self._wait_task = self._wait_task, None
+        try:
+            self._device_id = task.result()
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            self._device_id = None
+        self._name_retry = False
+        return self.async_show_progress_done(
+            next_step_id="name_purifier" if self._device_id else "pairing_timed_out"
+        )
+
+    async def async_step_name_purifier(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Name the purifier that just paired and optionally put it in an area."""
+        hub = self._get_hub()
+        device_id = self._device_id
+        if hub is None or not device_id:
+            return self.async_abort(reason="hub_not_running")
+        dev = hub.devices.get(device_id)
+        short = dev.short_id if dev else device_id[-4:].upper()
+        default_name = f"Winix C545 {short}"
         errors: dict[str, str] = {}
-        error_detail = ""
 
         if user_input is not None:
-            action = str(user_input.get("action", "refresh"))
-            if action == "finish":
-                await hub.async_stop_pairing()
-                return self.async_abort(reason="pairing_complete")
-            # "refresh" simply re-renders the live snapshot below
-
-        if not hub.pairing_active:
-            try:
-                await hub.async_start_pairing()
-            except OSError as err:
-                errors["base"] = "auth_port_busy"
-                error_detail = str(err)
-
-        snap = hub.get_pairing_snapshot()
-        ha_ip = detect_local_ipv4()
-        ha_port = getattr(self.hass.http, "server_port", 8123) or 8123
-        port_part = "" if ha_port == 80 else f":{ha_port}"
-        ha_base = f"http://{ha_ip}{port_part}"
-        pair_url = f"{ha_base}{PAIR_PAGE_PATH}"
-        mac_cmd = f"curl -fsSL {ha_base}{PAIR_SCRIPT_PATH} -o openix_pair.py"
-        win_cmd = f"irm {ha_base}{PAIR_PS1_PATH} -OutFile openix_pair.ps1"
-
-        events = snap.get("events", [])[-6:]
-        log_lines = (
-            "\n".join(f"[{e['time']}] {e['message']}" for e in events)
-            if events
-            else "Waiting for purifier..."
-        )
-        paired = snap.get("newly_paired", [])
-        connected = snap.get("connected_devices", [])
-        status_summary = (
-            f"Paired in this session: {', '.join(paired)}"
-            if paired
-            else f"Listening ({snap.get('remaining_s', 0)}s left). Connected purifiers: {len(connected)}."
-        )
+            name = str(user_input.get("name") or "").strip() or default_name
+            area_id = user_input.get("area") or None
+            if await self._async_name_device(device_id, name, area_id) or self._name_retry:
+                self._handled.append(device_id)
+                self._last_name = name
+                return await self.async_step_pair_next()
+            self._name_retry = True  # one more try: the device may not be registered yet
+            errors["base"] = "device_not_ready"
+            default_name = name
 
         return self.async_show_form(
-            step_id="pair_purifier",
+            step_id="name_purifier",
             data_schema=vol.Schema(
                 {
-                    vol.Required("action", default="finish" if paired else "refresh"): SelectSelector(
-                        SelectSelectorConfig(
-                            options=[
-                                SelectOptionDict(
-                                    value="refresh",
-                                    label="Refresh live pairing status (or pair another purifier)",
-                                ),
-                                SelectOptionDict(
-                                    value="finish",
-                                    label="Done — close pairing window",
-                                ),
-                            ],
-                            mode=SelectSelectorMode.LIST,
-                        )
-                    )
+                    vol.Required("name", default=default_name): str,
+                    vol.Optional("area"): AreaSelector(),
                 }
             ),
             errors=errors,
-            description_placeholders={
-                "pair_url": pair_url,
-                "mac_cmd": mac_cmd,
-                "win_cmd": win_cmd,
-                "broker_host": snap.get("broker_host", ""),
-                "status_summary": status_summary,
-                "pairing_log": log_lines,
-                "error_detail": error_detail or "None",
-            },
+            description_placeholders={"short_id": short},
         )
+
+    async def _async_name_device(self, device_id: str, name: str, area_id: str | None) -> bool:
+        """Set the user-chosen name/area on the device. Its registry entry appears a moment late."""
+        registry = dr.async_get(self.hass)
+        for attempt in range(7):  # about 3 seconds
+            # `async_get_device` is deprecated (identifiers are only unique per config entry)
+            entry = next(
+                (
+                    device
+                    for config_entry in self.hass.config_entries.async_entries(DOMAIN)
+                    for device in dr.async_entries_for_config_entry(
+                        registry, config_entry.entry_id
+                    )
+                    if (DOMAIN, device_id) in device.identifiers
+                ),
+                None,
+            )
+            if entry is not None:
+                changes: dict[str, Any] = {"name_by_user": name}
+                if area_id:
+                    changes["area_id"] = area_id
+                registry.async_update_device(entry.id, **changes)
+                return True
+            if attempt < 6:
+                await asyncio.sleep(0.5)
+        return False
+
+    async def async_step_pair_next(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """After naming: pair another purifier or finish."""
+        return self.async_show_menu(
+            step_id="pair_next",
+            menu_options=["pair_purifier", "pair_finish"],
+            description_placeholders={"name": self._last_name},
+        )
+
+    async def async_step_pairing_timed_out(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The window closed before a purifier paired."""
+        return self.async_show_menu(
+            step_id="pairing_timed_out",
+            menu_options=["pair_purifier", "pair_finish"],
+        )
+
+    async def async_step_pair_finish(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Close the pairing window and end the wizard."""
+        hub = self._get_hub()
+        if hub is not None:
+            await hub.async_stop_pairing()
+        return self.async_abort(reason="pairing_complete")
 
     async def async_step_hub_settings(
         self, user_input: dict[str, Any] | None = None
@@ -517,13 +667,17 @@ class OpenixOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         detail = ""
         current = {**self.config_entry.data, **self.config_entry.options}
+        old_mqtt = int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
+        old_auth = int(current.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
 
         if user_input is not None:
             new_mqtt = int(user_input[CONF_MQTT_PORT])
             new_auth = int(user_input[CONF_AUTH_PORT])
             renew_now = bool(user_input.get("renew_now", False))
             active_mqtt = hub.mqtt_port if (hub and hub.mqtt_server.is_running) else None
-            active_auth = hub.auth_port if (hub and hub.pairing_active) else None
+            # The pairing port is only bound during pairing: never block saving other
+            # settings because an unchanged pairing port is momentarily taken.
+            active_auth = old_auth
             port_err, port_detail = _validate_ports(
                 new_mqtt,
                 new_auth,
@@ -543,8 +697,6 @@ class OpenixOptionsFlow(OptionsFlow):
                     errors["base"] = "cert_error"
                     detail = str(err)
             if not errors:
-                old_mqtt = int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
-                old_auth = int(current.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
                 if new_mqtt == old_mqtt and new_auth == old_auth and hub is not None:
                     return self.async_abort(reason="settings_saved")
                 return self.async_create_entry(
@@ -660,11 +812,14 @@ class OpenixOptionsFlow(OptionsFlow):
         dir_default = str(self.config_entry.data.get(CONF_ACME_DIRECTORY, ""))
 
         if user_input is not None:
-            host = str(user_input[CONF_BROKER_HOST]).strip().lower()
+            host = _clean_host(user_input[CONF_BROKER_HOST])
             directory = str(user_input[CONF_ACME_DIRECTORY]).strip()
             eab_kid = str(user_input.get(CONF_ACME_EAB_KID, "")).strip() or None
             eab_hmac = str(user_input.get(CONF_ACME_EAB_HMAC, "")).strip() or None
+            host_err = _host_error(host)
             try:
+                if host_err:
+                    raise CertProvisionError(host_err[1], error_code=host_err[0])
                 store = await _get_cert_store(self.hass)
                 res = await store.async_provision_aws_acme(
                     async_get_clientsession(self.hass),
@@ -719,10 +874,13 @@ class OpenixOptionsFlow(OptionsFlow):
         host_default = str(self.config_entry.data.get(CONF_BROKER_HOST, ""))
 
         if user_input is not None:
-            host = str(user_input[CONF_BROKER_HOST]).strip().lower()
+            host = _clean_host(user_input[CONF_BROKER_HOST])
             cert_pem = str(user_input[CONF_MANUAL_CERT_PEM]).strip()
             key_pem = str(user_input[CONF_MANUAL_KEY_PEM]).strip()
+            host_err = _host_error(host)
             try:
+                if host_err:
+                    raise CertProvisionError(host_err[1], error_code=host_err[0])
                 store = await _get_cert_store(self.hass)
                 await store.async_install_manual_cert(host, cert_pem, key_pem)
                 self.hass.config_entries.async_update_entry(

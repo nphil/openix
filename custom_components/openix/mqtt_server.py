@@ -2,16 +2,18 @@
 
 Supports multiple C545 units simultaneously with:
 - Strict mTLS (`CERT_REQUIRED`) against Home Assistant's Openix Local Device CA
-- TLS 1.2 static RSA (`AES128-SHA256:AES256-SHA256`) with 35 s handshake timeout
+- TLS 1.2 static RSA (`AES128-SHA256:AES256-SHA256`) with 45 s handshake timeout
   (WFM60-SFP201 takes ~14.5 s to sign its RSA-2048 CertificateVerify)
-- TCP_NODELAY + serialized per-device QoS 1 A211 command queue for ~111 ms round-trip
-- Live SSLContext hot-reload when broker certificates renew
+- TCP_NODELAY + serialized per-device QoS 1 A211 command queue for ~100 ms round-trip
+- Per-purifier operations whose intermediate A210 reports are coalesced into one update
+- Listener restart on certificate renewal (new TLS context is built before the old one stops)
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+import contextlib
 from dataclasses import dataclass, field
 import json
 import logging
@@ -22,11 +24,21 @@ from typing import Any
 
 from .certs import OpenixCertStore
 from .const import (
+    ATTR_FAN,
+    ATTR_MODE,
+    ATTR_PLASMA,
+    ATTR_POWER,
     DEFAULT_CLIENT_IDLE_TIMEOUT_S,
     DEFAULT_COMMAND_TIMEOUT_S,
     DEFAULT_HANDSHAKE_TIMEOUT_S,
+    FAN_SLEEP,
+    FAN_SPEED_TO_CODE,
     MAX_CLIENT_IDLE_TIMEOUT_S,
+    MODE_AUTO,
+    MODE_MANUAL,
     POWER_OUTAGE_BOOT_WINDOW_S,
+    RECONNECT_GRACE_S,
+    SOCKET_CLOSE_TIMEOUT_S,
 )
 from .protocol import (
     CONTROL_TOPIC_RE,
@@ -56,6 +68,10 @@ from .protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class OpenixCommandError(Exception):
+    """A purifier command could not be delivered or was not confirmed by the purifier."""
 
 
 @dataclass
@@ -100,10 +116,33 @@ class OpenixDevice:
     cmd_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: _PendingCommand | None = None
     next_packet_id: int = 1
+    op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    hold_count: int = 0
+    update_held: bool = False
+    link_lost_at: float | None = None
 
     @property
     def has_status(self) -> bool:
         return self.state.has_status
+
+    @property
+    def reachable(self) -> bool:
+        """Connected, or disconnected so recently that a reconnect is still expected."""
+        if self.connected:
+            return True
+        return (
+            self.link_lost_at is not None
+            and time.monotonic() - self.link_lost_at < RECONNECT_GRACE_S
+        )
+
+    @property
+    def sw_version(self) -> str | None:
+        parts: list[str] = []
+        if self.state.wifi_version:
+            parts.append(f"WiFi {self.state.wifi_version}")
+        if self.state.mcu_version:
+            parts.append(f"MCU {self.state.mcu_version}")
+        return " / ".join(parts) or None
 
     @property
     def short_id(self) -> str:
@@ -186,6 +225,7 @@ class OpenixMqttServer:
         self.devices: dict[str, OpenixDevice] = {}
         self._server: asyncio.AbstractServer | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
+        self.command_timeout_s = DEFAULT_COMMAND_TIMEOUT_S
 
     @property
     def is_running(self) -> bool:
@@ -211,6 +251,9 @@ class OpenixMqttServer:
 
         if restored_state is not None and not dev.state.has_status:
             dev.state = restored_state
+            if restored_state.has_status and not dev.connected:
+                # Startup grace: keep showing the saved state while the purifier reconnects
+                dev.link_lost_at = time.monotonic()
         if restore_after_power_loss is not None:
             dev.restore_after_power_loss = restore_after_power_loss
         if wifi_version and not dev.state.wifi_version:
@@ -223,13 +266,18 @@ class OpenixMqttServer:
         """Start the TLS 1.2 mTLS MQTT listener."""
         if self._server is not None:
             return
-        ssl_ctx = await self._certs.async_build_ssl_context(require_client_cert=True)
+        await self._async_listen(
+            await self._certs.async_build_ssl_context(require_client_cert=True)
+        )
+
+    async def _async_listen(self, ssl_ctx: ssl.SSLContext) -> None:
         self._server = await asyncio.start_server(
             self._client_connected,
             host=self.bind_host,
             port=self.port,
             ssl=ssl_ctx,
             ssl_handshake_timeout=DEFAULT_HANDSHAKE_TIMEOUT_S,
+            ssl_shutdown_timeout=SOCKET_CLOSE_TIMEOUT_S,
             reuse_address=True,
         )
         _LOGGER.info(
@@ -239,17 +287,18 @@ class OpenixMqttServer:
         )
 
     async def async_reload_tls(self) -> None:
-        """Restart the listening socket with a newly renewed server certificate.
+        """Restart the listener with a newly renewed server certificate.
 
-        Cleanly disconnects active purifier sockets first (avoiding Python 3.12+
-        server.wait_closed() deadlock) so purifiers immediately reconnect with the new cert.
+        The new TLS context is built first, so an unusable certificate leaves the running
+        broker untouched. Purifiers reconnect on their own within the reconnect grace period.
         """
+        ssl_ctx = await self._certs.async_build_ssl_context(require_client_cert=True)
         _LOGGER.info("Reloading Openix mTLS MQTT broker with renewed server certificate")
         await self.async_stop()
-        await self.async_start()
+        await self._async_listen(ssl_ctx)
 
     async def async_stop(self) -> None:
-        """Stop the broker and cleanly disconnect all active purifier sockets."""
+        """Stop the broker and disconnect all active purifier sockets."""
         server = self._server
         self._server = None
         if server is not None:
@@ -257,18 +306,21 @@ class OpenixMqttServer:
             if hasattr(server, "close_clients"):
                 server.close_clients()
 
-        for task in list(self._active_tasks):
-            task.cancel()
+        writers: list[asyncio.StreamWriter] = []
         for dev in self.devices.values():
             if dev.writer is not None:
-                await self._close_writer(dev.writer)
+                writers.append(dev.writer)
                 dev.writer = None
             if dev.connected:
                 dev.connected = False
+                dev.link_lost_at = time.monotonic()
                 self._fail_pending(dev)
-                if self._on_device_update:
-                    self._on_device_update(dev)
+                self._notify(dev)
 
+        for task in list(self._active_tasks):
+            task.cancel()
+        if writers:
+            await asyncio.gather(*(self._close_writer(w) for w in writers))
         if self._active_tasks:
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
         self._active_tasks.clear()
@@ -414,15 +466,18 @@ class OpenixMqttServer:
                 peer_ip,
                 err,
             )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Unexpected error in Openix purifier session from %s", peer_ip)
         finally:
-            await self._close_writer(writer)
             if bound_device is not None and bound_device.writer is writer:
+                # Publish the loss before the (bounded) TLS close so entities never lag behind
                 bound_device.writer = None
                 bound_device.connected = False
+                bound_device.link_lost_at = time.monotonic()
                 self._fail_pending(bound_device)
                 _LOGGER.info("Winix C545 %s disconnected", bound_device.device_id)
-                if self._on_device_update:
-                    self._on_device_update(bound_device)
+                self._notify(bound_device)
+            await self._close_writer(writer)
 
     def _bind_device(
         self,
@@ -443,8 +498,9 @@ class OpenixMqttServer:
 
         # Close any superseded socket cleanly
         if dev.writer is not None and dev.writer is not writer:
-            old_writer = dev.writer
-            asyncio.create_task(self._close_writer(old_writer))
+            task = asyncio.create_task(self._close_writer(dev.writer))
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
             self._fail_pending(dev)
 
         dev.device_group = device_group
@@ -455,6 +511,7 @@ class OpenixMqttServer:
         if mac_hint:
             dev.mac_hint = mac_hint
         dev.connected = True
+        dev.link_lost_at = None
         dev.last_seen = time.time()
         dev.session_connected_at = time.monotonic()
         dev.session_saw_a240 = False
@@ -478,8 +535,7 @@ class OpenixMqttServer:
         )
         if is_new and self._on_device_new:
             self._on_device_new(dev)
-        if self._on_device_update:
-            self._on_device_update(dev)
+        self._notify(dev)
         if self._on_pairing_device_connected:
             self._on_pairing_device_connected(dev)
         return dev
@@ -535,8 +591,7 @@ class OpenixMqttServer:
 
         if topic == f"Winix/Conn/{suffix}" and api_no == "A100":
             _LOGGER.debug("Winix C545 %s ready (A100)", bound_device.device_id)
-            if self._on_device_update:
-                self._on_device_update(bound_device)
+            self._notify(bound_device)
             return bound_device
 
         if topic != f"Winix/Event/{suffix}":
@@ -591,8 +646,7 @@ class OpenixMqttServer:
                 elapsed_ms,
             )
 
-        if self._on_device_update:
-            self._on_device_update(bound_device)
+        self._notify(bound_device)
         return bound_device
 
     async def async_send_command(
@@ -653,6 +707,103 @@ class OpenixMqttServer:
                     dev.pending = None
                 raise
 
+    # ------------------------------------------------------------------
+    # User-level operations: serialized per purifier, one coalesced update each
+    # ------------------------------------------------------------------
+
+    def _notify(self, dev: OpenixDevice) -> None:
+        """Publish a device update, or hold it while an operation is running.
+
+        Every A211 step is confirmed by its own full A210 report, so a sequence such as
+        power on -> Manual -> High would publish two intermediate states. Holding them lets
+        Home Assistant and HomeKit see a single clean transition to the final state.
+        """
+        if dev.hold_count:
+            dev.update_held = True
+            return
+        if self._on_device_update:
+            self._on_device_update(dev)
+
+    @contextlib.asynccontextmanager
+    async def _operation(self, device_id: str) -> AsyncIterator[OpenixDevice]:
+        """Run one operation at a time per purifier and publish its result once."""
+        dev = self.devices.get(device_id)
+        if dev is None:
+            raise OpenixCommandError("This purifier is not known to Openix")
+        # Held from the moment the operation is queued, so back-to-back operations
+        # (e.g. a dragged HomeKit slider) also publish only their final state.
+        dev.hold_count += 1
+        try:
+            async with dev.op_lock:
+                yield dev
+        finally:
+            dev.hold_count -= 1
+            if not dev.hold_count and dev.update_held:
+                dev.update_held = False
+                self._notify(dev)
+
+    async def _step(self, dev: OpenixDevice, attr_key: str, attr_value: str) -> None:
+        """Send one A211 attribute and require its A210 confirmation."""
+        try:
+            confirmed = await self.async_send_command(
+                dev.device_id, attr_key, attr_value, timeout_s=self.command_timeout_s
+            )
+        except ConnectionError as err:
+            raise OpenixCommandError("The purifier is offline") from err
+        if not confirmed:
+            raise OpenixCommandError("The purifier did not confirm the change")
+
+    async def _ensure_on(self, dev: OpenixDevice) -> None:
+        if not (dev.state.has_status and dev.state.power):
+            await self._step(dev, ATTR_POWER, "1")
+
+    async def async_set_power(self, device_id: str, on: bool) -> None:
+        async with self._operation(device_id) as dev:
+            await self._step(dev, ATTR_POWER, "1" if on else "0")
+
+    async def async_set_plasmawave(self, device_id: str, on: bool) -> None:
+        async with self._operation(device_id) as dev:
+            await self._step(dev, ATTR_PLASMA, "1" if on else "0")
+
+    async def async_set_auto(self, device_id: str) -> None:
+        """Switch to Auto mode, powering on first if needed."""
+        async with self._operation(device_id) as dev:
+            await self._ensure_on(dev)
+            await self._step(dev, ATTR_MODE, "01")
+
+    async def async_set_speed(self, device_id: str, speed: str) -> None:
+        """Set a fixed speed (or Sleep), powering on and leaving Auto first if needed."""
+        code = FAN_SPEED_TO_CODE.get(speed)
+        if not code:
+            raise ValueError(f"Unsupported fan speed: {speed!r}")
+        async with self._operation(device_id) as dev:
+            await self._ensure_on(dev)
+            # Sleep is accepted from Auto directly; a fixed speed needs Manual mode first
+            if speed != FAN_SLEEP and dev.state.mode == MODE_AUTO:
+                await self._step(dev, ATTR_MODE, "02")
+            await self._step(dev, ATTR_FAN, code)
+
+    async def async_restore_snapshot(
+        self, device_id: str, snapshot: PowerOutageSnapshot
+    ) -> None:
+        """Bring a purifier back to the mode, speed and PlasmaWave it had before an outage."""
+        async with self._operation(device_id) as dev:
+            await self._step(dev, ATTR_POWER, "1")
+            if snapshot.fan_speed == FAN_SLEEP:
+                # Sleep sets Manual + PlasmaWave off by itself
+                await self._step(dev, ATTR_FAN, FAN_SPEED_TO_CODE[FAN_SLEEP])
+                return
+            if snapshot.mode == MODE_AUTO:
+                if dev.state.mode != MODE_AUTO:
+                    await self._step(dev, ATTR_MODE, "01")
+            else:
+                if dev.state.mode != MODE_MANUAL:
+                    await self._step(dev, ATTR_MODE, "02")
+                if snapshot.fan_speed in FAN_SPEED_TO_CODE:
+                    await self._step(dev, ATTR_FAN, FAN_SPEED_TO_CODE[snapshot.fan_speed])
+            if dev.state.plasmawave != snapshot.plasmawave:
+                await self._step(dev, ATTR_PLASMA, "1" if snapshot.plasmawave else "0")
+
     @staticmethod
     def _fail_pending(dev: OpenixDevice) -> None:
         pending = dev.pending
@@ -662,8 +813,10 @@ class OpenixMqttServer:
 
     @staticmethod
     async def _close_writer(writer: asyncio.StreamWriter) -> None:
+        """Close a client socket, aborting if the peer never completes the TLS shutdown."""
         try:
             writer.close()
-            await writer.wait_closed()
+            await asyncio.wait_for(writer.wait_closed(), timeout=SOCKET_CLOSE_TIMEOUT_S)
         except Exception:  # noqa: BLE001
-            pass
+            with contextlib.suppress(Exception):
+                writer.transport.abort()

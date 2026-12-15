@@ -1,0 +1,130 @@
+"""Fan commands: one clean state change, correct presets, honest errors."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+
+from openix_harness import FakePurifier, wait_for
+
+
+async def _call(hass: HomeAssistant, service: str, entity_id: str, **data) -> None:
+    await hass.services.async_call(
+        "fan", service, {"entity_id": entity_id, **data}, blocking=True
+    )
+
+
+async def test_set_percentage_from_off_publishes_one_final_state(
+    hass: HomeAssistant, online, entities, record_states
+) -> None:
+    purifier: FakePurifier = await online(A02="0", A03="01")
+    fan_id = entities.id("fan", "fan")
+    assert hass.states.get(fan_id).state == "off"
+    seen = record_states(fan_id)
+
+    # Off + Auto needs three confirmed steps: power, Manual, then the speed
+    await _call(hass, "set_percentage", fan_id, percentage=75)
+    await hass.async_block_till_done()
+
+    assert purifier.received == [("A02", "1"), ("A03", "02"), ("A04", "03")]
+    assert len(seen) == 1, [(s.state, s.attributes["percentage"]) for s in seen]
+    assert seen[0].state == "on"
+    assert seen[0].attributes["percentage"] == 75
+    assert seen[0].attributes["preset_mode"] is None
+
+
+async def test_overlapping_set_percentage_calls_publish_once_and_last_request_wins(
+    hass: HomeAssistant, online, entities, record_states
+) -> None:
+    purifier: FakePurifier = await online(A02="0", A03="01")
+    fan_id = entities.id("fan", "fan")
+    seen = record_states(fan_id)
+
+    await asyncio.gather(
+        _call(hass, "set_percentage", fan_id, percentage=50),
+        _call(hass, "set_percentage", fan_id, percentage=100),
+    )
+    await hass.async_block_till_done()
+
+    assert purifier.received == [("A02", "1"), ("A03", "02"), ("A04", "02"), ("A04", "05")]
+    assert len(seen) == 1, [(s.state, s.attributes["percentage"]) for s in seen]
+    assert seen[0].state == "on"
+    assert seen[0].attributes["percentage"] == 100
+    assert seen[0].attributes["preset_mode"] is None
+
+
+async def test_presets_are_auto_and_sleep_and_sleep_has_no_percentage(
+    hass: HomeAssistant, online, entities
+) -> None:
+    await online(A02="1", A03="02", A04="03")
+    fan_id = entities.id("fan", "fan")
+    state = hass.states.get(fan_id)
+    assert state.attributes["preset_modes"] == ["auto", "sleep"]
+    assert state.attributes["percentage_step"] == 25
+    assert state.attributes["percentage"] == 75
+    assert state.attributes["preset_mode"] is None
+
+    await _call(hass, "set_preset_mode", fan_id, preset_mode="sleep")
+    await hass.async_block_till_done()
+    state = hass.states.get(fan_id)
+    assert state.state == "on"
+    assert state.attributes["preset_mode"] == "sleep"
+    assert state.attributes["percentage"] is None
+
+    await _call(hass, "set_preset_mode", fan_id, preset_mode="auto")
+    await hass.async_block_till_done()
+    state = hass.states.get(fan_id)
+    assert state.state == "on"
+    assert state.attributes["preset_mode"] == "auto"
+
+
+async def test_command_the_purifier_ignores_raises_and_the_next_one_still_works(
+    hass: HomeAssistant, online, entities
+) -> None:
+    purifier: FakePurifier = await online(A02="0", A03="01")
+    fan_id = entities.id("fan", "fan")
+    purifier.ignore.add("A02")
+
+    started = time.monotonic()
+    with pytest.raises(HomeAssistantError):
+        await _call(hass, "turn_on", fan_id)
+    # command_timeout_s is 0.3 s in these tests
+    assert time.monotonic() - started < 2.0
+    assert hass.states.get(fan_id).state == "off"
+
+    purifier.ignore.clear()
+    await _call(hass, "turn_on", fan_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(fan_id).state == "on"
+
+
+async def test_command_while_disconnected_fails_at_once_and_so_does_one_in_flight(
+    hass: HomeAssistant, hub, online, entities
+) -> None:
+    purifier: FakePurifier = await online(A02="0", A03="01")
+    fan_id = entities.id("fan", "fan")
+
+    # A command waiting for confirmation fails as soon as the link drops, not at the timeout
+    hub.mqtt_server.command_timeout_s = 30.0
+    purifier.ignore.add("A02")
+    pending = asyncio.create_task(_call(hass, "turn_on", fan_id))
+    await wait_for(lambda: purifier.received, message="command reaching the purifier")
+    await purifier.drop()
+    started = time.monotonic()
+    with pytest.raises(HomeAssistantError):
+        await pending
+    assert time.monotonic() - started < 2.0
+
+    # And a new command while the purifier is away
+    await wait_for(
+        lambda: hass.states.get(entities.id("binary_sensor", "connected")).state == "off"
+    )
+    started = time.monotonic()
+    with pytest.raises(HomeAssistantError, match="offline"):
+        await _call(hass, "turn_on", fan_id)
+    assert time.monotonic() - started < 1.0

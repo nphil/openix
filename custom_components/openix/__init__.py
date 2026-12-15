@@ -15,13 +15,12 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import CoreState, Event, HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import (
     config_validation as cv,
     device_registry as dr,
     entity_registry as er,
 )
-from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
@@ -127,6 +126,21 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Allow deleting a purifier from the UI once it is no longer connected.
+
+    A purifier that is still plugged in and paired would simply reconnect and reappear,
+    so removal is refused while its mTLS session is up.
+    """
+    hub: OpenixHub = entry.runtime_data
+    device_id = next(
+        (ident for domain, ident in device_entry.identifiers if domain == DOMAIN), None
+    )
+    return device_id is None or await hub.async_forget_device(device_id)
+
+
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
 
@@ -136,12 +150,15 @@ def _register_services(hass: HomeAssistant) -> None:
         return
     hass.data[_SERVICES_KEY] = True
 
-    async def _svc_start_pairing(call: ServiceCall) -> None:
+    def _active_hub() -> OpenixHub:
         hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
         if hub is None:
-            raise ValueError("Openix hub is not running")
+            raise HomeAssistantError("Openix hub is not running")
+        return hub
+
+    async def _svc_start_pairing(call: ServiceCall) -> None:
         timeout_s = int(call.data.get("duration", DEFAULT_PAIRING_TIMEOUT_S))
-        await hub.async_start_pairing(timeout_s=timeout_s)
+        await _active_hub().async_start_pairing(timeout_s=timeout_s)
 
     async def _svc_stop_pairing(_call: ServiceCall) -> None:
         hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
@@ -149,33 +166,27 @@ def _register_services(hass: HomeAssistant) -> None:
             await hub.async_stop_pairing()
 
     async def _svc_renew_certificate(call: ServiceCall) -> None:
-        hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
-        if hub is None:
-            raise ValueError("Openix hub is not running")
-        await hub.async_renew_certificate(force=bool(call.data.get("force", True)))
+        await _active_hub().async_renew_certificate(
+            force=bool(call.data.get("force", True))
+        )
 
     async def _svc_send_attribute(call: ServiceCall) -> None:
-        hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
-        if hub is None:
-            raise ValueError("Openix hub is not running")
+        hub = _active_hub()
         entity_id = str(call.data["entity_id"])
         attr = str(call.data["attribute"]).strip()
         val = str(call.data["value"]).strip()
 
-        ent_reg = er.async_get(hass)
-        ent = ent_reg.async_get(entity_id)
-        if ent is None or not ent.device_id:
-            raise ValueError(f"Unknown Openix entity: {entity_id}")
-        dev_reg = dr.async_get(hass)
-        dev_entry = dev_reg.async_get(ent.device_id)
-        if dev_entry is None:
-            raise ValueError(f"No device found for {entity_id}")
+        ent = er.async_get(hass).async_get(entity_id)
+        dev_entry = dr.async_get(hass).async_get(ent.device_id) if ent and ent.device_id else None
         device_id = next(
             (ident for dom, ident in dev_entry.identifiers if dom == DOMAIN), None
-        )
+        ) if dev_entry else None
         if not device_id:
-            raise ValueError(f"{entity_id} is not an Openix device")
-        confirmed = await hub.mqtt_server.async_send_command(device_id, attr, val)
+            raise HomeAssistantError(f"{entity_id} is not an Openix purifier")
+        try:
+            confirmed = await hub.mqtt_server.async_send_command(device_id, attr, val)
+        except ConnectionError as err:
+            raise HomeAssistantError("The purifier is offline") from err
         _LOGGER.info(
             "Openix send_attribute %s -> %s=%s (confirmed=%s)",
             device_id,
@@ -241,7 +252,7 @@ async def _async_register_card(hass: HomeAssistant) -> None:
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
 
 
-async def _async_add_resource(hass: HomeAssistant, retries: int = 12) -> None:
+async def _async_add_resource(hass: HomeAssistant) -> None:
     """Create or update the Lovelace resource entry for openix-card.js."""
     lovelace = hass.data.get("lovelace")
     resources = getattr(lovelace, "resources", None)
@@ -254,18 +265,10 @@ async def _async_add_resource(hass: HomeAssistant, retries: int = 12) -> None:
         )
         return
 
-    if not resources.loaded:
-        if retries <= 0:
-            _LOGGER.warning("Lovelace resources never loaded; add %s manually", CARD_URL)
-            return
-
-        async def _retry(_now) -> None:
-            await _async_add_resource(hass, retries - 1)
-
-        async_call_later(hass, 5, _retry)
-        return
-
     try:
+        # Home Assistant only loads the storage collection when a dashboard first asks for
+        # it; asking here loads it on demand instead of waiting for a browser to connect.
+        await resources.async_get_info()
         integration = await async_get_integration(hass, DOMAIN)
         url = f"{CARD_URL}?v={integration.version}"
         existing = next(
