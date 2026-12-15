@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import html
 import json
-from typing import TYPE_CHECKING
 
 from aiohttp import web
 
@@ -19,15 +18,12 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .const import (
-    DOMAIN,
     PAIR_PAGE_PATH,
     PAIR_PS1_PATH,
     PAIR_SCRIPT_PATH,
     PAIR_STATUS_PATH,
 )
-
-if TYPE_CHECKING:
-    from .hub import OpenixHub
+from .runtime import get_loaded_hub
 
 # Scripts and status must never be served from a browser/proxy cache (they embed live settings).
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -1220,10 +1216,6 @@ def render_pair_ps1(
     )
 
 
-def _get_active_hub(hass: HomeAssistant) -> OpenixHub | None:
-    return hass.data.get(DOMAIN, {}).get("active_hub")
-
-
 class OpenixPairPs1View(HomeAssistantView):
     """Serves the zero-install Windows PowerShell pairing script."""
 
@@ -1233,7 +1225,7 @@ class OpenixPairPs1View(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
-        hub = _get_active_hub(hass)
+        hub = get_loaded_hub(hass)
         if hub is None or not hub.cert_store.broker_host:
             return web.Response(
                 text="# Openix hub is not configured yet.\n",
@@ -1268,7 +1260,7 @@ class OpenixPairScriptView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
-        hub = _get_active_hub(hass)
+        hub = get_loaded_hub(hass)
         if hub is None or not hub.cert_store.broker_host:
             return web.Response(
                 text="# Openix hub is not configured yet.\n",
@@ -1303,7 +1295,7 @@ class OpenixPairStatusView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
-        hub = _get_active_hub(hass)
+        hub = get_loaded_hub(hass)
         if hub is None:
             return web.json_response({"active": False, "error": "Openix hub not running"}, status=503)
         if not hub.pairing_active:
@@ -1341,7 +1333,7 @@ class OpenixPairPageView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
-        hub = _get_active_hub(hass)
+        hub = get_loaded_hub(hass)
         if hub is None:
             return web.Response(text="Openix integration is not running.", status=503)
         if not hub.pairing_active:

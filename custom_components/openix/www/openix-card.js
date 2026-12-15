@@ -9,7 +9,7 @@
  * - Follows the active Home Assistant theme (dark, light, flat or glass).
  */
 
-const CARD_VERSION = "0.2.0";
+const CARD_VERSION = "0.3.0";
 
 const AQI_LABEL = { good: "Good", fair: "Fair", poor: "Poor" };
 
@@ -609,6 +609,7 @@ class OpenixCard extends HTMLElement {
         if (eid.startsWith("switch.")) {
           if (key === "plasmawave") out.plasmawave = eid;
           else if (key === "restore_after_power_loss") out.restore = eid;
+          else if (key === "sleep_mode") out.sleep = eid;
         } else if (eid.startsWith("sensor.") && sensorKeys[key]) {
           out[sensorKeys[key]] = eid;
         } else if (eid.startsWith("binary_sensor.")) {
@@ -685,7 +686,8 @@ class OpenixCard extends HTMLElement {
       link,
       on,
       speed,
-      modeId: !on ? null : speed === "sleep" ? "sleep" : auto ? "auto" : speed,
+      // Auto wins: in a dark room the purifier runs Auto at its sleep speed by itself
+      modeId: !on ? null : auto ? "auto" : speed === "sleep" ? "sleep" : speed,
       plasma,
       restore,
       aqi: AQI_LABEL[aqiState] ? aqiState : null,
@@ -708,6 +710,7 @@ class OpenixCard extends HTMLElement {
     if (!m.on) return "Off";
     if (m.modeId === "sleep") return "Sleep";
     const speed = SPEEDS[m.speed]?.label || "";
+    if (m.modeId === "auto" && m.speed === "sleep") return "Auto, sleep speed (room is dark)";
     return m.modeId === "auto" ? `Auto, ${speed.toLowerCase()}` : speed;
   }
 
@@ -744,10 +747,11 @@ class OpenixCard extends HTMLElement {
     if (p.kind === "power") {
       matched = (fan.state === "on") === p.value;
     } else if (p.kind === "mode") {
-      if (p.value === "auto" || p.value === "sleep") {
-        matched = fan.state === "on" && attrs.preset_mode === p.value;
+      if (p.value === "auto") {
+        matched = fan.state === "on" && attrs.preset_mode === "auto";
       } else {
-        matched = fan.state === "on" && !attrs.preset_mode && attrs.fan_speed === p.value;
+        // Sleep and the fixed speeds all show up as the fan_speed attribute
+        matched = fan.state === "on" && attrs.preset_mode !== "auto" && attrs.fan_speed === p.value;
       }
     } else if (p.kind === "plasma") {
       matched = (states[sib.plasmawave]?.state === "on") === p.value;
@@ -780,7 +784,10 @@ class OpenixCard extends HTMLElement {
     const m = this._model();
     if (m.link !== "ok") return;
     const pending = { kind: "mode", value: mode.id };
-    if (mode.preset) {
+    if (mode.id === "sleep" && m.sib.sleep) {
+      // Sleep is its own switch entity (kept out of the fan's presets for HomeKit)
+      this._call("switch", "turn_on", { entity_id: m.sib.sleep }, pending);
+    } else if (mode.preset) {
       this._call("fan", "set_preset_mode", { entity_id: m.sib.fan, preset_mode: mode.preset }, pending);
     } else {
       this._call("fan", "set_percentage", { entity_id: m.sib.fan, percentage: mode.percentage }, pending);

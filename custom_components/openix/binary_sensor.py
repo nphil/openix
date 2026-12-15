@@ -6,18 +6,20 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .entity import OpenixEntity, register_platform_devices
 from .hub import OpenixHub
+from .runtime import OpenixConfigEntry
+
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: OpenixConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Openix binary sensor entities."""

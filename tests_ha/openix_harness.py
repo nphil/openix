@@ -23,7 +23,12 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from cryptography.x509.oid import NameOID
 
-from custom_components.openix.acme import dump_private_key_pem
+from custom_components.openix.acme import (
+    CertProvisionError,
+    IssuedCertResult,
+    dump_private_key_pem,
+    validate_c545_chain,
+)
 from custom_components.openix.certs import (
     _generate_local_device_ca,
     mint_purifier_credentials,
@@ -299,3 +304,113 @@ class FakePurifier:
 
     async def close(self) -> None:
         await self.drop()
+
+
+class FakeCertAuthority:
+    """Stands in for the certificate relay, AWS ACME and the manual-certificate check.
+
+    Nothing touches the network. Every certificate it hands out is the test PKI's broker
+    certificate, so a running broker can load it. Set `relay_error` / `acme_error` to make the
+    next calls fail; `accept_manual` swaps the real Amazon-Root-CA check for a pass.
+    """
+
+    def __init__(self, pki: Pki) -> None:
+        self.pki = pki
+        self.relay_host = "u-0123456789ab.ox.example.test"
+        self.relay_error: Exception | None = None
+        self.relay_calls: list[str] = []
+        self.acme_error: Exception | None = None
+        self.acme_calls: list[tuple[str, str, str | None, str | None]] = []
+        self.accept_manual = False
+
+    def _issued(self, host: str, account_url: str = "") -> IssuedCertResult:
+        now = datetime.now(timezone.utc)
+        return IssuedCertResult(
+            hostname=host,
+            fullchain_pem=self.pki.server_cert_pem,
+            not_before=now - timedelta(days=1),
+            not_after=now + timedelta(days=60),
+            account_url=account_url,
+        )
+
+    async def request_relay_certificate(
+        self, _session: Any, relay_url: str, _identity_key: Any, _server_key: Any, **_kw: Any
+    ) -> IssuedCertResult:
+        self.relay_calls.append(relay_url)
+        if self.relay_error is not None:
+            raise self.relay_error
+        return self._issued(self.relay_host)
+
+    @property
+    def acme_client_class(self) -> type:
+        authority = self
+
+        class _Client:
+            def __init__(self, _session: Any, directory: str, _key: Any, account_url: Any = None):
+                self.directory = directory
+
+            async def ensure_account(self, *, eab_kid: str | None, eab_hmac: str | None) -> str:
+                self.eab = (eab_kid, eab_hmac)
+                if authority.acme_error is not None:
+                    raise authority.acme_error
+                return "https://acme.example.test/acct/1"
+
+            async def issue_certificate(
+                self, host: str, _server_key: Any, *, eab_kid: str | None, eab_hmac: str | None
+            ) -> IssuedCertResult:
+                authority.acme_calls.append((host, self.directory, eab_kid, eab_hmac))
+                return authority._issued(host, "https://acme.example.test/acct/1")
+
+        return _Client
+
+    def validate_c545_chain(
+        self, fullchain_pem: str, expected_hostname: str, *, private_key_pem: str | None = None
+    ) -> tuple[datetime, datetime]:
+        if not self.accept_manual:
+            return validate_c545_chain(
+                fullchain_pem, expected_hostname, private_key_pem=private_key_pem
+            )
+        now = datetime.now(timezone.utc)
+        return now - timedelta(days=1), now + timedelta(days=60)
+
+    @property
+    def manual_cert_pem(self) -> str:
+        return self.pki.server_cert_pem
+
+    @property
+    def manual_key_pem(self) -> str:
+        return self.pki.storage_data["server_key_pem"]
+
+
+class FakeDns:
+    """Scripted answers for the wizard's live DNS check (nothing is resolved for real).
+
+    Queue answers with `answer([...ips])` or `fail(exception)`; the last one repeats.
+    """
+
+    def __init__(self) -> None:
+        self._answers: list[tuple[list[str], str | None] | Exception] = []
+        self.calls: list[tuple[str, str | None]] = []
+
+    def answer(self, ips: list[str], error: str | None = None) -> None:
+        self._answers.append((ips, error))
+
+    def fail(self, err: Exception) -> None:
+        self._answers.append(err)
+
+    async def check(self, hostname: str, expected_ip: str | None = None) -> Any:
+        from custom_components.openix.hub import DnsCheckResult
+
+        self.calls.append((hostname, expected_ip))
+        item = self._answers[min(len(self.calls), len(self._answers)) - 1]
+        if isinstance(item, Exception):
+            raise item
+        ips, error = item
+        return DnsCheckResult(
+            hostname=hostname,
+            resolved_ips=ips,
+            expected_ip=expected_ip or "",
+            matches_ha=expected_ip in ips,
+            resolver_used="test resolver",
+            error=error,
+        )

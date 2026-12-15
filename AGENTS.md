@@ -8,8 +8,8 @@
 
 | Path | Contents |
 | :--- | :--- |
-| `hacs.json` | HACS integration manifest (`homeassistant >= 2025.2.0`) |
-| `custom_components/openix/` | Self-contained HA integration (`requirements: []`): hub, state persistence, reconnect grace & pairing window (`hub.py`), MQTT 3.1.1 & C545 codec (`protocol.py`), in-process TLS 1.2 mTLS MQTT broker with per-purifier operations, OS TCP keepalive & power-outage cold-boot detection (`mqtt_server.py`), on-demand local HTTPS `/auth` (`auth_server.py`), certificate & Local Device CA manager (`certs.py`, `acme.py`), guided `/openix/pair`, `/openix/pair.py` & `/openix/pair.ps1` helpers and the self-advancing pairing wizard (`provisioning.py`, `config_flow.py`), entities (`fan.py`, `switch.py`, `sensor.py`, `binary_sensor.py`), services (`services.yaml`), brand assets (`brand/`), and the Lovelace card (`www/openix-card.js`) |
+| `hacs.json` | HACS integration manifest (`homeassistant >= 2026.10.0`, the oldest release the test suite runs against) |
+| `custom_components/openix/` | Self-contained HA integration (`requirements: []`): hub, state persistence, reconnect grace & pairing window (`hub.py`), typed access to the loaded hub (`runtime.py`), MQTT 3.1.1 & C545 codec (`protocol.py`), in-process TLS 1.2 mTLS MQTT broker with per-purifier operations, OS TCP keepalive & power-outage cold-boot detection (`mqtt_server.py`), on-demand local HTTPS `/auth` (`auth_server.py`), certificate & Local Device CA manager (`certs.py`, `acme.py`), guided `/openix/pair`, `/openix/pair.py` & `/openix/pair.ps1` helpers (`provisioning.py`), setup, reconfigure and options flows incl. the self-advancing pairing wizard (`config_flow.py`), entities (`fan.py`, `switch.py`, `sensor.py`, `binary_sensor.py`), actions registered in `async_setup` (`__init__.py`, `services.yaml`), redacted diagnostics (`diagnostics.py`), repair issues (`issues.py`), all user-facing texts (`strings.json`, mirrored in `translations/en.json`), icons (`icons.json`), the quality-scale reference checklist (`quality_scale.yaml`), brand assets (`brand/`), and the Lovelace card (`www/openix-card.js`) |
 | `relay/` | Stateless certificate relay for zero-AWS onboarding (`u-<sha256(pubkey)[:12]>.<base_domain>`, private keys never leave HA): zero-dependency Cloudflare Worker (`relay/worker/`) and Docker option (`relay/server.py`) |
 | `tests/` | Fast suite with Home Assistant stubbed: codec, loopback TLS 1.2 + mTLS broker, per-purifier operations, certificates, relay, pairing helpers (`pytest`) |
 | `tests_ha/` | Suite that runs the integration inside a real Home Assistant test instance (`pytest-homeassistant-custom-component`): entities, single-update operations, reconnect grace, restart, device removal, pairing wizard |
@@ -25,13 +25,18 @@
 ```bash
 uv run --with pytest --with aiohttp --with cryptography pytest -v tests/
 uv run --with pytest-homeassistant-custom-component pytest -q tests_ha
+uv run --with pytest-homeassistant-custom-component --with mypy mypy custom_components/openix
 node relay/worker/test_worker.mjs
 python3 tools/softap_provision.py --self-test
 node --check custom_components/openix/www/openix-card.js
 node --check tools/lan/broker.mjs
 ```
 
-`tests/` must keep passing without Home Assistant installed; anything that needs the real thing (`hub.py`, entities, `config_flow.py`) is tested in `tests_ha/`.
+`tests/` must keep passing without Home Assistant installed; anything that needs the real thing (`hub.py`, entities, `config_flow.py`, actions, diagnostics, repair issues) is tested in `tests_ha/`. `mypy.ini` carries the strict settings Home Assistant core uses; the check must stay clean.
+
+## Quality Bar
+
+Home Assistant's [Integration Quality Scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/) is the reference (the scale itself is only awarded to core integrations). `custom_components/openix/quality_scale.yaml` records every rule as done or exempt with the reason; keep it true when behaviour changes. In practice: actions and every raised error are translated (`exceptions` in `strings.json`), every form field has a `data_description`, new entities get a translation key and an icon in `icons.json`, problems the user must act on become repair issues that clear themselves, and combined test coverage of both suites stays at 95 % or more (lowest today: `provisioning.py`, `switch.py`, `hub.py`).
 
 ## Release
 
@@ -47,7 +52,7 @@ Bump `version` in `custom_components/openix/manifest.json` and `CARD_VERSION` in
 - When updating `custom_components/openix/strings.json`, keep `custom_components/openix/translations/en.json` identical.
 - **One update per user-level change.** Every command path goes through `OpenixMqttServer._operation` (serialized per purifier, intermediate `A210` echoes held back, one publish at the end) and every step must be confirmed by an `A210`; an unconfirmed step raises `OpenixCommandError` (shown as `HomeAssistantError`). Never skip a command because the saved state already matches: the purifier echoes same-value commands, and that echo is what corrects stale state.
 - **No flapping.** Entities stay available through `RECONNECT_GRACE_S` after a link drop and after startup; only the **Connected** sensor follows the socket. Publish a disconnect before awaiting the socket close, and keep socket closes bounded (`SOCKET_CLOSE_TIMEOUT_S`).
-- **Fan shape (HomeKit depends on it):** presets are exactly `auto` and `sleep`; fixed speeds are the percentage (4 steps); Sleep reports no percentage.
+- **Fan shape (HomeKit depends on it):** the only preset is `auto`; fixed speeds are the percentage (4 steps); Sleep is the separate **Sleep mode** switch and reports no percentage on the fan. Never add another fan preset: HomeKit Bridge turns every preset except `auto` into a switch inside the Apple Home accessory.
 - Build the new TLS context before stopping the listener on certificate reload, and keep the renewal loop restarting a broker that is down.
 - The pairing helpers must stay pure ASCII, dependency-free (stock `python3`, Windows PowerShell 5.1), and must never read, store or transmit a saved Wi-Fi password; Home Assistant never receives the Wi-Fi password.
 - The card is built once per config and patched in place (no `innerHTML` re-render on state changes), reports `rows: "auto"` so it sizes itself, uses only Home Assistant theme variables plus its one accent, and opens its details in a native `<dialog>` (the card is a size container, so `position: fixed` would be trapped inside it).

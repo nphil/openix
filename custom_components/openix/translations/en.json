@@ -6,6 +6,9 @@
         "description": "Stock Winix C545 firmware requires an Amazon Root CA 1 TLS certificate. Choose Quick Setup (zero AWS account, your private key stays inside Home Assistant) or use your own domain.",
         "data": {
           "cert_mode": "Certificate & Domain Mode"
+        },
+        "data_description": {
+          "cert_mode": "How Openix gets the security certificate your purifiers require: the free relay needs nothing from you, the other two use a domain you own."
         }
       },
       "relay": {
@@ -15,6 +18,11 @@
           "relay_url": "Openix Certificate Relay URL",
           "mqtt_port": "Local mTLS MQTT Port (auto-checked free port, default 8894)",
           "auth_port": "Temporary Local Pairing Port (default 443)"
+        },
+        "data_description": {
+          "relay_url": "The web address of the free certificate relay that signs your certificate. Keep the default unless you run your own relay.",
+          "mqtt_port": "The port on Home Assistant that your purifiers connect to once they are paired. Keep the suggested free port unless you need a different one.",
+          "auth_port": "The port Home Assistant opens only while you pair a purifier. Keep 443 unless another app on this computer already uses it."
         }
       },
       "aws_acme": {
@@ -27,6 +35,14 @@
           "acme_eab_hmac": "EAB HMAC Key (required for first registration)",
           "mqtt_port": "Local mTLS MQTT Port",
           "auth_port": "Temporary Local Pairing Port"
+        },
+        "data_description": {
+          "broker_host": "The full name purifiers will connect to, on a domain you own, for example openix.yourdomain.com (no https:// or port).",
+          "acme_directory": "The ACME directory web address that AWS Certificate Manager shows for your account.",
+          "acme_eab_kid": "The External Account Binding key ID from AWS Certificate Manager. Needed only the first time; leave it empty to reuse the account Openix already saved.",
+          "acme_eab_hmac": "The matching External Account Binding HMAC key from AWS Certificate Manager. Needed only the first time; leave it empty to reuse the saved account. It is not stored.",
+          "mqtt_port": "The port on Home Assistant that your purifiers connect to once they are paired. Keep the suggested free port unless you need a different one.",
+          "auth_port": "The port Home Assistant opens only while you pair a purifier. Keep 443 unless another app on this computer already uses it."
         }
       },
       "manual": {
@@ -38,6 +54,13 @@
           "manual_key_pem": "Private Key PEM (RSA 2048)",
           "mqtt_port": "Local mTLS MQTT Port",
           "auth_port": "Temporary Local Pairing Port"
+        },
+        "data_description": {
+          "broker_host": "The full name purifiers will connect to, on a domain you own, for example openix.yourdomain.com (no https:// or port).",
+          "manual_cert_pem": "The whole certificate file for your hostname, usually called fullchain.pem, pasted as text. It must be issued by Amazon Root CA 1.",
+          "manual_key_pem": "The private key file that belongs to that certificate (RSA 2048), pasted as text. It stays inside Home Assistant.",
+          "mqtt_port": "The port on Home Assistant that your purifiers connect to once they are paired. Keep the suggested free port unless you need a different one.",
+          "auth_port": "The port Home Assistant opens only while you pair a purifier. Keep 443 unless another app on this computer already uses it."
         }
       },
       "dns_check": {
@@ -45,6 +68,61 @@
         "description": "Your Amazon Root CA 1 certificate is ready!\n\nAdd one local DNS A-record in your router (UniFi, Pi-hole, AdGuard Home, pfSense, etc.):\n\n`{broker_host}` → `{ha_ip}`\n\n**Live DNS check:** {dns_status}\n\nClick **Submit** once added (or check the box below if DNS is only set on your IoT VLAN).",
         "data": {
           "skip_dns_check": "Continue even if Home Assistant cannot resolve this name yet (split/VLAN DNS)"
+        },
+        "data_description": {
+          "skip_dns_check": "Tick this when the name is only set on another network, such as your IoT VLAN, so Home Assistant cannot see it from here."
+        }
+      },
+      "reconfigure": {
+        "title": "Change certificate mode or MQTT port",
+        "description": "Choose how Openix gets its broker certificate and which port purifiers connect to. On the next screen you enter that mode's details.\n\n**Changing the broker hostname or the MQTT port means pairing every purifier again**, because purifiers remember both. Keep the same hostname and port to just renew the certificate.\n\nLast detail: {error_detail}",
+        "data": {
+          "cert_mode": "Certificate & Domain Mode",
+          "mqtt_port": "Local mTLS MQTT Port"
+        },
+        "data_description": {
+          "cert_mode": "How Openix gets the security certificate your purifiers require: the free relay needs nothing from you, the other two use a domain you own.",
+          "mqtt_port": "The port on Home Assistant that your purifiers connect to once they are paired. Keep the suggested free port unless you need a different one."
+        }
+      },
+      "reconfigure_relay": {
+        "title": "Switch to Quick Setup (Certificate Relay)",
+        "description": "Quick Setup gives you a new hostname under the relay's domain when you come from another mode, so purifiers must be paired again.\n\nLast detail: {error_detail}",
+        "data": {
+          "relay_url": "Openix Certificate Relay URL"
+        },
+        "data_description": {
+          "relay_url": "The web address of the free certificate relay that signs your certificate. Keep the default unless you run your own relay."
+        }
+      },
+      "reconfigure_aws_acme": {
+        "title": "Switch to Your Own Domain (AWS ACME)",
+        "description": "Changing the broker hostname means pairing every purifier again.\n\nLast detail: {error_detail}",
+        "data": {
+          "broker_host": "Your Broker Hostname",
+          "acme_directory": "AWS ACME Directory URL",
+          "acme_eab_kid": "EAB Key ID",
+          "acme_eab_hmac": "EAB HMAC Key"
+        },
+        "data_description": {
+          "broker_host": "The full name purifiers will connect to, on a domain you own, for example openix.yourdomain.com (no https:// or port).",
+          "acme_directory": "The ACME directory web address that AWS Certificate Manager shows for your account.",
+          "acme_eab_kid": "The External Account Binding key ID from AWS Certificate Manager. Needed only the first time; leave it empty to reuse the account Openix already saved.",
+          "acme_eab_hmac": "The matching External Account Binding HMAC key from AWS Certificate Manager. Needed only the first time; leave it empty to reuse the saved account. It is not stored."
+        }
+      },
+      "reconfigure_manual": {
+        "title": "Switch to Your Own Domain (Manual Certificate)",
+        "description": "Changing the broker hostname means pairing every purifier again.\n\nLast detail: {error_detail}",
+        "data": {
+          "broker_host": "Your Broker Hostname",
+          "manual_cert_pem": "Full Certificate Chain PEM",
+          "manual_key_pem": "Private Key PEM"
+        },
+        "data_description": {
+          "broker_host": "The full name purifiers will connect to, on a domain you own, for example openix.yourdomain.com (no https:// or port).",
+          "manual_cert_pem": "The whole certificate file for your hostname, usually called fullchain.pem, pasted as text. It must be issued by Amazon Root CA 1.",
+          "manual_key_pem": "The private key file that belongs to that certificate (RSA 2048), pasted as text. It stays inside Home Assistant."
         }
       }
     },
@@ -74,7 +152,8 @@
     },
     "abort": {
       "already_configured": "Openix hub is already configured. Open Configure on the integration to pair purifiers or adjust settings.",
-      "already_in_progress": "Openix setup is already open in another window. Finish or close it first."
+      "already_in_progress": "Openix setup is already open in another window. Finish or close it first.",
+      "reconfigure_successful": "Openix settings updated. Purifiers reconnect on their own; if you changed the hostname or the MQTT port, pair each purifier again."
     }
   },
   "options": {
@@ -83,8 +162,7 @@
         "title": "Openix Hub",
         "menu_options": {
           "pair_purifier": "Pair a New Winix C545 Purifier (Guided Wizard)",
-          "hub_settings": "Hub Ports & Certificate Status",
-          "change_cert_mode": "Change Domain / Certificate Mode"
+          "hub_settings": "Pairing Port & Certificate Status"
         }
       },
       "pair_purifier": {
@@ -93,45 +171,15 @@
         "data": {}
       },
       "hub_settings": {
-        "title": "Hub Ports & Certificate Health",
-        "description": "**Active Certificate:** {cert_summary}\n\nOpenix automatically renews Quick Setup and AWS ACME certificates 15 days before expiry.\n\nLast detail: {error_detail}",
+        "title": "Pairing Port & Certificate Health",
+        "description": "**Active Certificate:** {cert_summary}\n\nOpenix automatically renews Quick Setup and AWS ACME certificates 15 days before expiry. To change the certificate mode, the hostname or the MQTT port, use **Reconfigure** on the integration page instead.\n\nLast detail: {error_detail}",
         "data": {
-          "mqtt_port": "Local mTLS MQTT Port",
           "auth_port": "Temporary Local Pairing Port",
           "renew_now": "Renew broker certificate now"
-        }
-      },
-      "change_cert_mode": {
-        "title": "Change Domain / Certificate Mode",
-        "description": "Switch between Quick Setup (ox.15ch.uk), your own AWS ACME domain, or a manually supplied Amazon Root CA 1 certificate. Note: changing the broker hostname requires re-pairing purifiers to point at the new hostname.",
-        "data": {
-          "cert_mode": "Certificate & Domain Mode"
-        }
-      },
-      "reconfig_relay": {
-        "title": "Switch to Quick Setup (Certificate Relay)",
-        "description": "Last detail: {error_detail}",
-        "data": {
-          "relay_url": "Openix Certificate Relay URL"
-        }
-      },
-      "reconfig_aws_acme": {
-        "title": "Switch to Your Own Domain (AWS ACME)",
-        "description": "Last detail: {error_detail}",
-        "data": {
-          "broker_host": "Your Broker Hostname",
-          "acme_directory": "AWS ACME Directory URL",
-          "acme_eab_kid": "EAB Key ID",
-          "acme_eab_hmac": "EAB HMAC Key"
-        }
-      },
-      "reconfig_manual": {
-        "title": "Switch to Your Own Domain (Manual Certificate)",
-        "description": "Last detail: {error_detail}",
-        "data": {
-          "broker_host": "Your Broker Hostname",
-          "manual_cert_pem": "Full Certificate Chain PEM",
-          "manual_key_pem": "Private Key PEM"
+        },
+        "data_description": {
+          "auth_port": "The port Home Assistant opens only while you pair a purifier. Keep 443 unless another app on this computer already uses it.",
+          "renew_now": "Tick this to order a fresh broker certificate right now instead of waiting for the automatic renewal 15 days before expiry."
         }
       },
       "name_purifier": {
@@ -140,6 +188,10 @@
         "data": {
           "name": "Name",
           "area": "Area (optional)"
+        },
+        "data_description": {
+          "name": "The name this purifier gets in Home Assistant, for example Bedroom purifier.",
+          "area": "The room this purifier belongs to. You can leave it empty and set it later."
         }
       },
       "pair_next": {
@@ -187,8 +239,7 @@
     "abort": {
       "hub_not_running": "Openix hub is not running. Reload the integration first.",
       "pairing_complete": "Pairing window closed cleanly. Your connected purifiers remain online.",
-      "settings_saved": "Openix settings updated.",
-      "cert_updated": "Certificate updated and reloaded on the local mTLS broker."
+      "settings_saved": "Openix settings updated."
     },
     "progress": {
       "wait_for_purifier": "Waiting for your purifier. Use a Mac, Windows or Linux computer (a phone can't do this step).\n\n1. Paste one command into a terminal:\n   - Mac or Linux: `{mac_cmd}`\n   - Windows PowerShell: `{win_cmd}`\n2. When it asks, hold the purifier's Wi-Fi button for 3 seconds, then join the **WINIX SMART** Wi-Fi network.\n3. Pick your home Wi-Fi (press Enter if it is the one shown) and type its password.\n\nPrefer a page with copy buttons and a checklist? Open {pair_url} on that computer.\n\nThis screen moves on by itself when the purifier connects."
@@ -200,8 +251,7 @@
         "state_attributes": {
           "preset_mode": {
             "state": {
-              "auto": "Auto",
-              "sleep": "Sleep"
+              "auto": "Auto"
             }
           }
         }
@@ -210,6 +260,9 @@
     "switch": {
       "plasmawave": {
         "name": "PlasmaWave"
+      },
+      "sleep_mode": {
+        "name": "Sleep mode"
       },
       "restore_after_power_loss": {
         "name": "Restore after power outage"
@@ -249,6 +302,99 @@
       },
       "filter_replacement": {
         "name": "Filter replacement"
+      }
+    }
+  },
+  "exceptions": {
+    "device_offline": {
+      "message": "The purifier is offline. Check that it is powered and on Wi-Fi, then try again."
+    },
+    "command_not_confirmed": {
+      "message": "The purifier did not confirm the change. Try again in a moment."
+    },
+    "unknown_device": {
+      "message": "This purifier is not known to Openix."
+    },
+    "not_an_openix_purifier": {
+      "message": "{entity_id} is not an Openix purifier."
+    },
+    "entry_not_loaded": {
+      "message": "Openix is not set up or is still starting. Check Settings > Devices & services > Openix."
+    },
+    "attribute_required": {
+      "message": "Enter both an attribute code (for example A02) and a value."
+    },
+    "broker_start_failed": {
+      "message": "Openix could not start its local broker on port {port}: {error}. Another program may be using that port. Home Assistant will retry automatically."
+    },
+    "certificate_unavailable": {
+      "message": "Openix could not load or obtain its broker certificate: {error}. Home Assistant will retry automatically."
+    },
+    "setup_failed": {
+      "message": "Openix could not start: {error}. Home Assistant will retry automatically."
+    },
+    "pairing_failed": {
+      "message": "Pairing could not be started: {error}"
+    },
+    "certificate_renewal_failed": {
+      "message": "The broker certificate could not be renewed: {error}"
+    }
+  },
+  "issues": {
+    "certificate_expiring": {
+      "title": "Openix broker certificate is about to expire",
+      "description": "Openix could not renew its broker certificate and it is valid for {days} more day(s) (last error: {error}). When it expires, your purifiers can no longer connect locally. Check that Home Assistant has internet access, then run the Openix \"Renew broker certificate\" action. This message goes away by itself once renewal works."
+    },
+    "certificate_expiring_manual": {
+      "title": "Your Openix certificate needs replacing",
+      "description": "The certificate you supplied is valid for {days} more day(s). Openix cannot renew a manually supplied certificate. Open Settings > Devices & services > Openix, choose Reconfigure and upload a new certificate before it expires, or your purifiers can no longer connect locally. This message goes away by itself once the new certificate is installed."
+    },
+    "broker_not_running": {
+      "title": "Openix local broker is not running",
+      "description": "The local broker that your purifiers connect to could not be started on port {port} for several minutes (last error: {error}). Another program may be using that port. Free the port or choose another one with Reconfigure on the Openix integration. This message goes away by itself once the broker is running."
+    }
+  },
+  "services": {
+    "start_pairing": {
+      "name": "Start purifier pairing",
+      "description": "Opens the temporary local HTTPS /auth endpoint so a Winix C545 can be paired directly to Home Assistant.",
+      "fields": {
+        "duration": {
+          "name": "Duration",
+          "description": "How long (in seconds) to keep the pairing window open before it closes by itself."
+        }
+      }
+    },
+    "stop_pairing": {
+      "name": "Stop purifier pairing",
+      "description": "Immediately closes the temporary local HTTPS /auth endpoint."
+    },
+    "renew_certificate": {
+      "name": "Renew broker certificate",
+      "description": "Checks or force-renews the Amazon Root CA 1 broker certificate and reloads the local mTLS listener.",
+      "fields": {
+        "force": {
+          "name": "Force renewal",
+          "description": "Issue a fresh certificate even if more than 15 days remain."
+        }
+      }
+    },
+    "send_attribute": {
+      "name": "Send raw attribute (advanced)",
+      "description": "Sends a single Winix C545 A211 attribute/value pair directly to a connected purifier over local mTLS.",
+      "fields": {
+        "entity_id": {
+          "name": "Purifier entity",
+          "description": "The purifier's fan entity."
+        },
+        "attribute": {
+          "name": "Attribute key",
+          "description": "Winix attribute code (for example A02, A03, A04, A07, A21)."
+        },
+        "value": {
+          "name": "Attribute value",
+          "description": "String value to send (for example \"0\", \"1\", \"01\")."
+        }
       }
     }
   }

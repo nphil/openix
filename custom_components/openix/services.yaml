@@ -1,10 +1,6 @@
 start_pairing:
-  name: Start purifier pairing
-  description: Open the temporary local HTTPS /auth endpoint so a Winix C545 can be paired directly to Home Assistant.
   fields:
     duration:
-      name: Duration
-      description: How long (in seconds) to keep the pairing window open before auto-closing.
       default: 600
       selector:
         number:
@@ -13,40 +9,27 @@ start_pairing:
           unit_of_measurement: s
 
 stop_pairing:
-  name: Stop purifier pairing
-  description: Immediately close the temporary local HTTPS /auth endpoint.
 
 renew_certificate:
-  name: Renew broker certificate
-  description: Check or force-renew the Amazon Root CA 1 broker certificate and reload the local mTLS listener.
   fields:
     force:
-      name: Force renewal
-      description: Issue a fresh certificate even if more than 15 days remain.
       default: true
       selector:
         boolean:
 
 send_attribute:
-  name: Send raw attribute (advanced)
-  description: Send a single Winix C545 A211 attribute/value pair directly to a connected purifier over local mTLS.
   fields:
     entity_id:
-      name: Purifier entity
       required: true
       selector:
         entity:
           integration: openix
           domain: fan
     attribute:
-      name: Attribute key
-      description: Winix attribute code (e.g. A02, A03, A04, A07, A21).
       required: true
       selector:
         text:
     value:
-      name: Attribute value
-      description: String value to send (e.g. "0", "1", "01").
       required: true
       selector:
         text:

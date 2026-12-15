@@ -41,6 +41,7 @@ from .const import (
     STATE_STORAGE_KEY,
     STATE_STORAGE_VERSION,
 )
+from .issues import async_update_broker_issue, async_update_certificate_issue
 from .mqtt_server import (
     OpenixCommandError,
     OpenixDevice,
@@ -50,6 +51,13 @@ from .mqtt_server import (
 from .protocol import PurifierState
 
 _LOGGER = logging.getLogger(__name__)
+
+# `OpenixCommandError.reason` -> key in the `exceptions` section of strings.json
+_COMMAND_ERROR_KEYS = {
+    "offline": "device_offline",
+    "not_confirmed": "command_not_confirmed",
+    "unknown_device": "unknown_device",
+}
 
 
 def _normalize_mac(value: str) -> str:
@@ -176,7 +184,7 @@ def detect_local_ipv4() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("1.1.1.1", 80))
-            ip = s.getsockname()[0]
+            ip = str(s.getsockname()[0])
             if ip and not ip.startswith("127."):
                 return ip
     except OSError:
@@ -192,8 +200,11 @@ def detect_local_ipv4() -> str:
 
 async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsCheckResult:
     """Resolve hostname live against the LAN router first (bypassing hassio_dns cache)."""
-    expected = expected_ip or detect_local_ipv4()
-    gateway = detect_default_gateway_ipv4()
+    # Both probe the host with blocking calls (/proc read, socket): keep them off the event loop
+    expected = expected_ip
+    if not expected:
+        expected = await asyncio.to_thread(detect_local_ipv4)
+    gateway = await asyncio.to_thread(detect_default_gateway_ipv4)
 
     # 1. Direct query to LAN gateway/router DNS avoids hassio_dns's 30-min NXDOMAIN cache.
     #    Only short-circuit on a match; if the gateway doesn't have the record (e.g. user
@@ -307,6 +318,12 @@ class OpenixHub:
         self._pairing_issued_macs: set[str] = set()
         self._newly_paired_ids: list[str] = []
         self._pairing_changed = asyncio.Event()
+        # Repair-issue bookkeeping: what the renewal loop and renewals have seen going wrong
+        self.renewal_failures = 0
+        self.last_renewal_error: str | None = None
+        self.broker_error: str | None = None
+        self._broker_down_since: float | None = None
+        self._loop_failing = False
 
     @property
     def devices(self) -> dict[str, OpenixDevice]:
@@ -355,8 +372,8 @@ class OpenixHub:
         for dev in self.devices.values():
             self._saved_sigs[dev.device_id] = self._persist_sig(dev)
             self._arm_grace_timer(dev)
-        self.hass.data.setdefault(DOMAIN, {})["active_hub"] = self
         self._renewal_task = asyncio.create_task(self._renewal_loop())
+        self._update_issues()
 
     async def async_stop(self) -> None:
         """Stop background tasks, close local mTLS listeners, and flush saved state."""
@@ -382,8 +399,6 @@ class OpenixHub:
         await self.async_stop_pairing()
         await self.mqtt_server.async_stop()
         await self._async_save_states()
-        if self.hass.data.get(DOMAIN, {}).get("active_hub") is self:
-            self.hass.data[DOMAIN].pop("active_hub", None)
 
     async def _renewal_loop(self) -> None:
         """Keep the broker certificate fresh and the listener up, retrying quickly on failure."""
@@ -398,6 +413,7 @@ class OpenixHub:
                     await self.mqtt_server.async_start()
                 await self.async_renew_certificate(force=False)
                 delay_s = float(CERT_CHECK_INTERVAL_S)
+                self._note_loop_success()
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
@@ -406,11 +422,50 @@ class OpenixHub:
                     if self.mqtt_server.is_running
                     else BROKER_RESTART_RETRY_S
                 )
-                _LOGGER.warning(
-                    "Openix certificate/broker check failed (retrying in %d s): %s",
-                    int(delay_s),
-                    err,
-                )
+                self._note_loop_failure(err, delay_s)
+
+    def _note_loop_failure(self, err: Exception, retry_s: float) -> None:
+        """Log an outage once, and remember what went wrong for the repair issues."""
+        if self.mqtt_server.is_running:
+            self._broker_down_since = None
+            self.broker_error = None
+        else:
+            if self._broker_down_since is None:
+                self._broker_down_since = time.monotonic()
+            self.broker_error = str(err)[:300]
+        if not self._loop_failing:
+            self._loop_failing = True
+            _LOGGER.warning(
+                "Openix certificate/broker check failed (retrying every %d s until it works): %s",
+                int(retry_s),
+                err,
+            )
+        else:
+            _LOGGER.debug("Openix certificate/broker check still failing: %s", err)
+        self._update_issues()
+
+    def _note_loop_success(self) -> None:
+        self._broker_down_since = None
+        self.broker_error = None
+        if self._loop_failing:
+            self._loop_failing = False
+            _LOGGER.info("Openix certificate/broker check is working again")
+        self._update_issues()
+
+    def _update_issues(self) -> None:
+        """Raise or clear the repair issues for the current certificate and broker state."""
+        async_update_certificate_issue(
+            self.hass,
+            self.cert_store.get_status(),
+            renewal_failures=self.renewal_failures,
+            last_error=self.last_renewal_error,
+        )
+        async_update_broker_issue(
+            self.hass,
+            port=self.mqtt_port,
+            down_since=self._broker_down_since,
+            error=self.broker_error,
+        )
 
     async def _async_load_states(self) -> None:
         """Restore last known purifier states & power-outage preferences from HA storage."""
@@ -482,7 +537,17 @@ class OpenixHub:
     async def async_renew_certificate(self, *, force: bool = False) -> bool:
         """Renew the broker certificate if due (or forced) and reload TLS listeners."""
         session = async_get_clientsession(self.hass)
-        renewed = await self.cert_store.async_renew_if_needed(session, force=force)
+        try:
+            renewed = await self.cert_store.async_renew_if_needed(session, force=force)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            self.renewal_failures += 1
+            self.last_renewal_error = str(err)[:300]
+            self._update_issues()
+            raise
+        self.renewal_failures = 0
+        self.last_renewal_error = None
         if renewed:
             self._tls_reload_pending = True
         if self._tls_reload_pending:
@@ -490,6 +555,7 @@ class OpenixHub:
             await self.mqtt_server.async_reload_tls()
             self._tls_reload_pending = False
             _LOGGER.info("Openix broker certificate renewed and loaded cleanly")
+        self._update_issues()
         return renewed
 
     def get_cert_status(self) -> CertStatus:
@@ -739,7 +805,10 @@ class OpenixHub:
         try:
             await operation
         except OpenixCommandError as err:
-            raise HomeAssistantError(str(err)) from err
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key=_COMMAND_ERROR_KEYS[err.reason],
+            ) from err
 
     async def async_set_power(self, device_id: str, on: bool) -> None:
         await self._async_run(self.mqtt_server.async_set_power(device_id, on))

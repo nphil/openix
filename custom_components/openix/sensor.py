@@ -12,7 +12,6 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, PERCENTAGE, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -20,6 +19,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .entity import OpenixEntity, register_platform_devices
 from .hub import OpenixHub
 from .mqtt_server import OpenixDevice
+from .runtime import OpenixConfigEntry
+
+PARALLEL_UPDATES = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,7 +87,7 @@ SENSOR_DESCRIPTIONS: tuple[OpenixSensorDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: OpenixConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Openix sensor entities."""

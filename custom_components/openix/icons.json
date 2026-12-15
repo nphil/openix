@@ -8,6 +8,12 @@
     "switch": {
       "plasmawave": {
         "default": "mdi:creation"
+      },
+      "sleep_mode": {
+        "default": "mdi:power-sleep"
+      },
+      "restore_after_power_loss": {
+        "default": "mdi:restart"
       }
     },
     "sensor": {
@@ -40,6 +46,20 @@
       "filter_replacement": {
         "default": "mdi:alert-circle-outline"
       }
+    }
+  },
+  "services": {
+    "start_pairing": {
+      "service": "mdi:link-variant-plus"
+    },
+    "stop_pairing": {
+      "service": "mdi:link-variant-off"
+    },
+    "renew_certificate": {
+      "service": "mdi:certificate"
+    },
+    "send_attribute": {
+      "service": "mdi:send"
     }
   }
 }

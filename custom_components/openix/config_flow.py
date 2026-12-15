@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import voluptuous as vol
+if TYPE_CHECKING:
+    # Home Assistant installs probatio in place of voluptuous: same objects at run time
+    import probatio as vol
+else:
+    import voluptuous as vol
 
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
@@ -157,13 +162,75 @@ def _format_cert_error(err: CertProvisionError) -> tuple[str, str]:
     return key, str(err)
 
 
-async def _get_cert_store(hass: HomeAssistant) -> OpenixCertStore:
-    hub: OpenixHub | None = hass.data.get(DOMAIN, {}).get("active_hub")
+def _entry_hub(entry: ConfigEntry | None) -> OpenixHub | None:
+    """The running hub of a loaded config entry (None while the entry is not loaded)."""
+    if entry is not None and entry.state is ConfigEntryState.LOADED:
+        hub: OpenixHub = entry.runtime_data
+        return hub
+    return None
+
+
+async def _get_cert_store(hass: HomeAssistant, entry: ConfigEntry | None = None) -> OpenixCertStore:
+    hub = _entry_hub(entry)
     if hub is not None:
         return hub.cert_store
     store = OpenixCertStore(Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True))
     await store.async_load()
     return store
+
+
+async def _switch_to_relay(
+    hass: HomeAssistant, entry: ConfigEntry, relay_url: str
+) -> tuple[str, dict[str, Any]]:
+    """Provision via the relay; return the (title, data) the entry gets."""
+    store = await _get_cert_store(hass, entry)
+    res = await store.async_provision_relay(async_get_clientsession(hass), relay_url)
+    return f"Openix ({res.hostname})", {
+        **entry.data,
+        CONF_CERT_MODE: CERT_MODE_RELAY,
+        CONF_BROKER_HOST: res.hostname,
+        CONF_RELAY_URL: relay_url,
+    }
+
+
+async def _switch_to_aws_acme(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    host: str,
+    directory: str,
+    eab_kid: str | None,
+    eab_hmac: str | None,
+) -> tuple[str, dict[str, Any]]:
+    """Order a certificate from the user's AWS ACME; return the (title, data) the entry gets."""
+    host_err = _host_error(host)
+    if host_err:
+        raise CertProvisionError(host_err[1], error_code=host_err[0])
+    store = await _get_cert_store(hass, entry)
+    res = await store.async_provision_aws_acme(
+        async_get_clientsession(hass), host, directory, eab_kid=eab_kid, eab_hmac=eab_hmac
+    )
+    return f"Openix ({res.hostname})", {
+        **entry.data,
+        CONF_CERT_MODE: CERT_MODE_AWS_ACME,
+        CONF_BROKER_HOST: res.hostname,
+        CONF_ACME_DIRECTORY: directory,
+    }
+
+
+async def _switch_to_manual(
+    hass: HomeAssistant, entry: ConfigEntry, host: str, cert_pem: str, key_pem: str
+) -> tuple[str, dict[str, Any]]:
+    """Verify and install the user's own certificate; return the (title, data) the entry gets."""
+    host_err = _host_error(host)
+    if host_err:
+        raise CertProvisionError(host_err[1], error_code=host_err[0])
+    store = await _get_cert_store(hass, entry)
+    await store.async_install_manual_cert(host, cert_pem, key_pem)
+    return f"Openix ({host})", {
+        **entry.data,
+        CONF_CERT_MODE: CERT_MODE_MANUAL,
+        CONF_BROKER_HOST: host,
+    }
 
 
 def _validate_ports(
@@ -468,6 +535,213 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             },
         )
 
+    # -- Reconfigure (certificate mode, broker hostname, MQTT port) ----------------------------
+    #
+    #   reconfigure (mode + MQTT port) -> reconfigure_relay | reconfigure_aws_acme
+    #                                     | reconfigure_manual -> abort "reconfigure_successful"
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose the certificate mode and the MQTT port the purifiers connect to."""
+        entry = self._get_reconfigure_entry()
+        current = {**entry.data, **entry.options}
+        errors: dict[str, str] = {}
+        detail = ""
+
+        if user_input is not None:
+            mqtt_port = int(user_input[CONF_MQTT_PORT])
+            hub = _entry_hub(entry)
+            active_mqtt = hub.mqtt_port if (hub and hub.mqtt_server.is_running) else None
+            # The pairing port is not edited here and is only bound during pairing.
+            auth_port = int(current.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
+            port_err, detail = _validate_ports(
+                mqtt_port,
+                auth_port,
+                active_mqtt_port=active_mqtt,
+                active_auth_port=auth_port,
+            )
+            if port_err:
+                errors["base"] = port_err
+            else:
+                self._mqtt_port = mqtt_port
+                mode = str(user_input[CONF_CERT_MODE])
+                if mode == CERT_MODE_RELAY:
+                    return await self.async_step_reconfigure_relay()
+                if mode == CERT_MODE_AWS_ACME:
+                    return await self.async_step_reconfigure_aws_acme()
+                return await self.async_step_reconfigure_manual()
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_CERT_MODE,
+                        default=str(entry.data.get(CONF_CERT_MODE, CERT_MODE_RELAY)),
+                    ): _mode_selector(),
+                    vol.Required(
+                        CONF_MQTT_PORT,
+                        default=int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT)),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                }
+            ),
+            errors=errors,
+            description_placeholders={"error_detail": detail or "None"},
+        )
+
+    async def _reconfigure_apply(
+        self, entry: ConfigEntry, title: str, data: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """Save the new certificate settings (and a changed MQTT port) and end the flow.
+
+        When the entry changed, its update listener reloads the whole integration (new hub,
+        new certificate, new port), so the running broker is left alone: reloading its TLS at
+        the same time could re-bind the port after the entry reload stopped it. When nothing
+        changed (same hostname, same port) the renewed certificate is loaded into the running
+        broker directly. A changed MQTT port stays where this installation already keeps it
+        (options), because setup reads `{**data, **options}`.
+        """
+        current = {**entry.data, **entry.options}
+        port_changed = self._mqtt_port != int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
+        if port_changed:
+            changed = self.hass.config_entries.async_update_entry(
+                entry,
+                title=title,
+                data=data,
+                options={**entry.options, CONF_MQTT_PORT: self._mqtt_port},
+            )
+        else:
+            changed = self.hass.config_entries.async_update_entry(entry, title=title, data=data)
+        hub = _entry_hub(entry)
+        if not changed and hub is not None:
+            await hub.mqtt_server.async_reload_tls()
+        return self.async_abort(reason="reconfigure_successful")
+
+    async def async_step_reconfigure_relay(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Quick Setup through the certificate relay."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        detail = ""
+
+        if user_input is not None:
+            relay_url = str(user_input[CONF_RELAY_URL]).strip().rstrip("/")
+            try:
+                title, data = await _switch_to_relay(self.hass, entry, relay_url)
+                return await self._reconfigure_apply(entry, title, data)
+            except CertProvisionError as err:
+                err_key, detail = _format_cert_error(err)
+                errors["base"] = err_key
+            except Exception as err:  # noqa: BLE001
+                errors["base"] = "cert_error"
+                detail = str(err)
+                _LOGGER.exception("Unexpected error switching Openix to relay mode")
+
+        return self.async_show_form(
+            step_id="reconfigure_relay",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_RELAY_URL,
+                        default=str(entry.data.get(CONF_RELAY_URL, DEFAULT_RELAY_URL)),
+                    ): str
+                }
+            ),
+            errors=errors,
+            description_placeholders={"error_detail": detail or "None"},
+        )
+
+    async def async_step_reconfigure_aws_acme(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Your own domain with automatic AWS ACM Public ACME."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        detail = ""
+
+        if user_input is not None:
+            host = _clean_host(user_input[CONF_BROKER_HOST])
+            directory = str(user_input[CONF_ACME_DIRECTORY]).strip()
+            eab_kid = str(user_input.get(CONF_ACME_EAB_KID, "")).strip() or None
+            eab_hmac = str(user_input.get(CONF_ACME_EAB_HMAC, "")).strip() or None
+            try:
+                title, data = await _switch_to_aws_acme(
+                    self.hass, entry, host, directory, eab_kid, eab_hmac
+                )
+                return await self._reconfigure_apply(entry, title, data)
+            except CertProvisionError as err:
+                err_key, detail = _format_cert_error(err)
+                errors["base"] = err_key
+            except Exception as err:  # noqa: BLE001
+                errors["base"] = "cert_error"
+                detail = str(err)
+                _LOGGER.exception("Unexpected error switching Openix to AWS ACME mode")
+
+        return self.async_show_form(
+            step_id="reconfigure_aws_acme",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_BROKER_HOST, default=str(entry.data.get(CONF_BROKER_HOST, ""))
+                    ): str,
+                    vol.Required(
+                        CONF_ACME_DIRECTORY,
+                        default=str(entry.data.get(CONF_ACME_DIRECTORY, "")),
+                    ): str,
+                    vol.Optional(CONF_ACME_EAB_KID, default=""): str,
+                    vol.Optional(CONF_ACME_EAB_HMAC, default=""): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders={"error_detail": detail or "None"},
+        )
+
+    async def async_step_reconfigure_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Your own domain with a manually supplied Amazon Root CA 1 certificate."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        detail = ""
+
+        if user_input is not None:
+            host = _clean_host(user_input[CONF_BROKER_HOST])
+            cert_pem = str(user_input[CONF_MANUAL_CERT_PEM]).strip()
+            key_pem = str(user_input[CONF_MANUAL_KEY_PEM]).strip()
+            try:
+                title, data = await _switch_to_manual(self.hass, entry, host, cert_pem, key_pem)
+                return await self._reconfigure_apply(entry, title, data)
+            except CertProvisionError as err:
+                err_key, detail = _format_cert_error(err)
+                errors["base"] = err_key
+            except Exception as err:  # noqa: BLE001
+                errors["base"] = "cert_error"
+                detail = str(err)
+                _LOGGER.exception("Unexpected error switching Openix to manual cert mode")
+
+        return self.async_show_form(
+            step_id="reconfigure_manual",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_BROKER_HOST, default=str(entry.data.get(CONF_BROKER_HOST, ""))
+                    ): str,
+                    vol.Required(CONF_MANUAL_CERT_PEM): TextSelector(
+                        TextSelectorConfig(multiline=True)
+                    ),
+                    vol.Required(CONF_MANUAL_KEY_PEM): TextSelector(
+                        TextSelectorConfig(multiline=True)
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders={"error_detail": detail or "None"},
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
@@ -475,7 +749,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class OpenixOptionsFlow(OptionsFlow):
-    """Guided Purifier Pairing Wizard, Hub Settings, and Domain/Cert Switcher."""
+    """Guided Purifier Pairing Wizard, pairing port, and certificate status."""
 
     def __init__(self) -> None:
         self._wait_task: asyncio.Task[str | None] | None = None
@@ -486,15 +760,15 @@ class OpenixOptionsFlow(OptionsFlow):
         self._pairing_opened = False
 
     def _get_hub(self) -> OpenixHub | None:
-        return self.hass.data.get(DOMAIN, {}).get("active_hub")
+        return _entry_hub(self.config_entry)
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Main Openix menu: Pair a purifier, hub settings, or change domain/cert."""
+        """Main Openix menu: pair a purifier, or pairing port and certificate status."""
         return self.async_show_menu(
             step_id="init",
-            menu_options=["pair_purifier", "hub_settings", "change_cert_mode"],
+            menu_options=["pair_purifier", "hub_settings"],
         )
 
     # -- Pairing wizard ---------------------------------------------------------------------
@@ -662,16 +936,19 @@ class OpenixOptionsFlow(OptionsFlow):
     async def async_step_hub_settings(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage MQTT/Auth ports, view certificate health, or renew certificate now."""
+        """Set the pairing port, renew the certificate now, and see the certificate's health.
+
+        The MQTT port is changed through Reconfigure; it is only read here so the pairing port
+        can never be set to the same number.
+        """
         hub = self._get_hub()
         errors: dict[str, str] = {}
         detail = ""
         current = {**self.config_entry.data, **self.config_entry.options}
-        old_mqtt = int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
+        mqtt_port = int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
         old_auth = int(current.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
 
         if user_input is not None:
-            new_mqtt = int(user_input[CONF_MQTT_PORT])
             new_auth = int(user_input[CONF_AUTH_PORT])
             renew_now = bool(user_input.get("renew_now", False))
             active_mqtt = hub.mqtt_port if (hub and hub.mqtt_server.is_running) else None
@@ -679,7 +956,7 @@ class OpenixOptionsFlow(OptionsFlow):
             # settings because an unchanged pairing port is momentarily taken.
             active_auth = old_auth
             port_err, port_detail = _validate_ports(
-                new_mqtt,
+                mqtt_port,
                 new_auth,
                 active_mqtt_port=active_mqtt,
                 active_auth_port=active_auth,
@@ -697,14 +974,13 @@ class OpenixOptionsFlow(OptionsFlow):
                     errors["base"] = "cert_error"
                     detail = str(err)
             if not errors:
-                if new_mqtt == old_mqtt and new_auth == old_auth and hub is not None:
+                if new_auth == old_auth and hub is not None:
                     return self.async_abort(reason="settings_saved")
+                # Keep whatever else this installation stores in options (older ones keep the
+                # MQTT port there: replacing the options would silently drop it).
                 return self.async_create_entry(
                     title="",
-                    data={
-                        CONF_MQTT_PORT: new_mqtt,
-                        CONF_AUTH_PORT: new_auth,
-                    },
+                    data={**self.config_entry.options, CONF_AUTH_PORT: new_auth},
                 )
 
         cert_summary = "Unavailable"
@@ -722,14 +998,9 @@ class OpenixOptionsFlow(OptionsFlow):
             step_id="hub_settings",
             data_schema=vol.Schema(
                 {
-                    vol.Required(
-                        CONF_MQTT_PORT,
-                        default=int(current.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT)),
-                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
-                    vol.Required(
-                        CONF_AUTH_PORT,
-                        default=int(current.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT)),
-                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                    vol.Required(CONF_AUTH_PORT, default=old_auth): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=65535)
+                    ),
                     vol.Optional("renew_now", default=False): bool,
                 }
             ),
@@ -738,185 +1009,4 @@ class OpenixOptionsFlow(OptionsFlow):
                 "cert_summary": cert_summary,
                 "error_detail": detail or "None",
             },
-        )
-
-    async def async_step_change_cert_mode(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Switch between Quick Setup (ox.15ch.uk), Your Own AWS ACME Domain, or BYO Cert."""
-        if user_input is not None:
-            mode = str(user_input[CONF_CERT_MODE])
-            if mode == CERT_MODE_RELAY:
-                return await self.async_step_reconfig_relay()
-            if mode == CERT_MODE_AWS_ACME:
-                return await self.async_step_reconfig_aws_acme()
-            return await self.async_step_reconfig_manual()
-
-        current_mode = str(self.config_entry.data.get(CONF_CERT_MODE, CERT_MODE_RELAY))
-        return self.async_show_form(
-            step_id="change_cert_mode",
-            data_schema=vol.Schema(
-                {vol.Required(CONF_CERT_MODE, default=current_mode): _mode_selector()}
-            ),
-        )
-
-    async def async_step_reconfig_relay(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        errors: dict[str, str] = {}
-        detail = ""
-        relay_default = str(self.config_entry.data.get(CONF_RELAY_URL, DEFAULT_RELAY_URL))
-
-        if user_input is not None:
-            relay_url = str(user_input[CONF_RELAY_URL]).strip().rstrip("/")
-            try:
-                store = await _get_cert_store(self.hass)
-                res = await store.async_provision_relay(
-                    async_get_clientsession(self.hass), relay_url
-                )
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    title=f"Openix ({res.hostname})",
-                    data={
-                        **self.config_entry.data,
-                        CONF_CERT_MODE: CERT_MODE_RELAY,
-                        CONF_BROKER_HOST: res.hostname,
-                        CONF_RELAY_URL: relay_url,
-                    },
-                )
-                hub = self._get_hub()
-                if hub is not None:
-                    await hub.mqtt_server.async_reload_tls()
-                return self.async_abort(reason="cert_updated")
-            except CertProvisionError as err:
-                err_key, detail = _format_cert_error(err)
-                errors["base"] = err_key
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = "cert_error"
-                detail = str(err)
-                _LOGGER.exception("Unexpected error switching Openix to relay mode")
-
-        return self.async_show_form(
-            step_id="reconfig_relay",
-            data_schema=vol.Schema({vol.Required(CONF_RELAY_URL, default=relay_default): str}),
-            errors=errors,
-            description_placeholders={"error_detail": detail or "None"},
-        )
-
-    async def async_step_reconfig_aws_acme(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        errors: dict[str, str] = {}
-        detail = ""
-        host_default = str(self.config_entry.data.get(CONF_BROKER_HOST, ""))
-        dir_default = str(self.config_entry.data.get(CONF_ACME_DIRECTORY, ""))
-
-        if user_input is not None:
-            host = _clean_host(user_input[CONF_BROKER_HOST])
-            directory = str(user_input[CONF_ACME_DIRECTORY]).strip()
-            eab_kid = str(user_input.get(CONF_ACME_EAB_KID, "")).strip() or None
-            eab_hmac = str(user_input.get(CONF_ACME_EAB_HMAC, "")).strip() or None
-            host_err = _host_error(host)
-            try:
-                if host_err:
-                    raise CertProvisionError(host_err[1], error_code=host_err[0])
-                store = await _get_cert_store(self.hass)
-                res = await store.async_provision_aws_acme(
-                    async_get_clientsession(self.hass),
-                    host,
-                    directory,
-                    eab_kid=eab_kid,
-                    eab_hmac=eab_hmac,
-                )
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    title=f"Openix ({res.hostname})",
-                    data={
-                        **self.config_entry.data,
-                        CONF_CERT_MODE: CERT_MODE_AWS_ACME,
-                        CONF_BROKER_HOST: res.hostname,
-                        CONF_ACME_DIRECTORY: directory,
-                    },
-                )
-                hub = self._get_hub()
-                if hub is not None:
-                    await hub.mqtt_server.async_reload_tls()
-                return self.async_abort(reason="cert_updated")
-            except CertProvisionError as err:
-                err_key, detail = _format_cert_error(err)
-                errors["base"] = err_key
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = "cert_error"
-                detail = str(err)
-                _LOGGER.exception("Unexpected error switching Openix to AWS ACME mode")
-
-        return self.async_show_form(
-            step_id="reconfig_aws_acme",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_BROKER_HOST, default=host_default): str,
-                    vol.Required(CONF_ACME_DIRECTORY, default=dir_default): str,
-                    vol.Optional(CONF_ACME_EAB_KID, default=""): str,
-                    vol.Optional(CONF_ACME_EAB_HMAC, default=""): TextSelector(
-                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
-                    ),
-                }
-            ),
-            errors=errors,
-            description_placeholders={"error_detail": detail or "None"},
-        )
-
-    async def async_step_reconfig_manual(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        errors: dict[str, str] = {}
-        detail = ""
-        host_default = str(self.config_entry.data.get(CONF_BROKER_HOST, ""))
-
-        if user_input is not None:
-            host = _clean_host(user_input[CONF_BROKER_HOST])
-            cert_pem = str(user_input[CONF_MANUAL_CERT_PEM]).strip()
-            key_pem = str(user_input[CONF_MANUAL_KEY_PEM]).strip()
-            host_err = _host_error(host)
-            try:
-                if host_err:
-                    raise CertProvisionError(host_err[1], error_code=host_err[0])
-                store = await _get_cert_store(self.hass)
-                await store.async_install_manual_cert(host, cert_pem, key_pem)
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    title=f"Openix ({host})",
-                    data={
-                        **self.config_entry.data,
-                        CONF_CERT_MODE: CERT_MODE_MANUAL,
-                        CONF_BROKER_HOST: host,
-                    },
-                )
-                hub = self._get_hub()
-                if hub is not None:
-                    await hub.mqtt_server.async_reload_tls()
-                return self.async_abort(reason="cert_updated")
-            except CertProvisionError as err:
-                err_key, detail = _format_cert_error(err)
-                errors["base"] = err_key
-            except Exception as err:  # noqa: BLE001
-                errors["base"] = "cert_error"
-                detail = str(err)
-                _LOGGER.exception("Unexpected error switching Openix to manual cert mode")
-
-        return self.async_show_form(
-            step_id="reconfig_manual",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_BROKER_HOST, default=host_default): str,
-                    vol.Required(CONF_MANUAL_CERT_PEM): TextSelector(
-                        TextSelectorConfig(multiline=True)
-                    ),
-                    vol.Required(CONF_MANUAL_KEY_PEM): TextSelector(
-                        TextSelectorConfig(multiline=True)
-                    ),
-                }
-            ),
-            errors=errors,
-            description_placeholders={"error_detail": detail or "None"},
         )
