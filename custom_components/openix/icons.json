@@ -28,8 +28,20 @@
       "air_quality": {
         "default": "mdi:air-filter"
       },
+      "pm1": {
+        "default": "mdi:blur"
+      },
       "pm25": {
         "default": "mdi:blur"
+      },
+      "pm10": {
+        "default": "mdi:blur"
+      },
+      "co2": {
+        "default": "mdi:molecule-co2"
+      },
+      "fan_rpm": {
+        "default": "mdi:fan"
       },
       "air_purification_index": {
         "default": "mdi:air-purifier"

@@ -9,7 +9,7 @@
  * - Follows the active Home Assistant theme (dark, light, flat or glass).
  */
 
-const CARD_VERSION = "0.4.1";
+const CARD_VERSION = "0.5.0";
 
 const AQI_LABEL = { good: "Good", fair: "Fair", poor: "Poor", very_poor: "Very poor" };
 const BRIGHTNESS_LEVELS = [
@@ -162,8 +162,14 @@ function c710Svg(uid, charcoal) {
     </svg>`;
 }
 
-function purifierSvg(uid, charcoal, model) {
-  if (typeof model === "string" && /^c[67]10/i.test(model)) {
+function isCylinderModel(model, styleOverride) {
+  if (styleOverride === "cylinder") return true;
+  if (styleOverride === "flat") return false;
+  return typeof model === "string" && /^(c[67]10|t500|t800|t810|t1000|tower|zero_?compact)/i.test(model);
+}
+
+function purifierSvg(uid, charcoal, model, styleOverride) {
+  if (isCylinderModel(model, styleOverride)) {
     return c710Svg(uid, charcoal);
   }
   const body = charcoal ? ["#38414e", "#2b333e", "#1e242d"] : ["#f7f8fa", "#eceff4", "#dfe4ec"];
@@ -945,7 +951,8 @@ class OpenixCard extends HTMLElement {
   _build() {
     const root = this.shadowRoot;
     const initialModel = this._model().model || "C545";
-    this._svgModel = initialModel;
+    const style = this._config.style || "auto";
+    this._svgKey = `${initialModel}:${style}`;
     root.innerHTML = `
       <style>${STYLES}</style>
       <ha-card>
@@ -959,7 +966,7 @@ class OpenixCard extends HTMLElement {
           </div>
           <div class="ox-body">
             <button class="ox-stage" type="button" aria-label="Purifier details">
-              ${purifierSvg(this._uid, this._config.finish === "charcoal", initialModel)}
+              ${purifierSvg(this._uid, this._config.finish === "charcoal", initialModel, style)}
             </button>
             <div class="ox-facts">
               <div class="ox-fact">
@@ -1092,9 +1099,15 @@ class OpenixCard extends HTMLElement {
     const speedMeta = SPEEDS[m.speed] || SPEEDS.off;
     const pending = this._pending;
 
-    if (m.model && m.model !== this._svgModel) {
-      this._svgModel = m.model;
-      el.stage.innerHTML = purifierSvg(this._uid, this._config.finish === "charcoal", m.model);
+    const svgKey = `${m.model || "C545"}:${this._config.style || "auto"}`;
+    if (svgKey !== this._svgKey) {
+      this._svgKey = svgKey;
+      el.stage.innerHTML = purifierSvg(
+        this._uid,
+        this._config.finish === "charcoal",
+        m.model,
+        this._config.style || "auto"
+      );
     }
 
     this.dataset.theme = this._dark === false ? "light" : "dark";
@@ -1197,6 +1210,19 @@ const EDITOR_SCHEMA = [
       },
     },
   },
+  {
+    name: "style",
+    selector: {
+      select: {
+        mode: "dropdown",
+        options: [
+          { value: "auto", label: "Auto (by model)" },
+          { value: "flat", label: "Flat tower (C545, AM90, 5520, C909)" },
+          { value: "cylinder", label: "Cylinder (C710, C610, T500, T800, T1000)" },
+        ],
+      },
+    },
+  },
   { name: "show_filter", selector: { boolean: {} } },
   { name: "show_plasmawave", selector: { boolean: {} } },
 ];
@@ -1205,13 +1231,14 @@ const EDITOR_LABELS = {
   entity: "Purifier",
   name: "Name (optional)",
   finish: "Colour of your purifier",
+  style: "Purifier shape",
   show_filter: "Show filter life",
   show_plasmawave: "Show PlasmaWave switch",
 };
 
 class OpenixCardEditor extends HTMLElement {
   setConfig(config) {
-    this._config = { finish: "white", show_filter: true, show_plasmawave: true, ...config };
+    this._config = { finish: "white", style: "auto", show_filter: true, show_plasmawave: true, ...config };
     this._render();
   }
 
@@ -1249,7 +1276,7 @@ if (!window.customCards.some((card) => card.type === "openix-card")) {
   window.customCards.push({
     type: "openix-card",
     name: "Openix Air Purifier",
-    description: "Winix C545 air purifier: live air quality, modes, filter life and PlasmaWave.",
+    description: "Winix air purifier (C545, C710, and compatible models): live air quality, PM2.5, modes, filter life and PlasmaWave.",
     preview: true,
   });
 }

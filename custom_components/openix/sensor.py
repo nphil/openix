@@ -14,8 +14,10 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import (
     CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    CONCENTRATION_PARTS_PER_MILLION,
     EntityCategory,
     PERCENTAGE,
+    REVOLUTIONS_PER_MINUTE,
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
@@ -46,6 +48,15 @@ SENSOR_DESCRIPTIONS: tuple[OpenixSensorDescription, ...] = (
         value_fn=lambda d: d.state.air_quality,
     ),
     OpenixSensorDescription(
+        key="pm1",
+        translation_key="pm1",
+        device_class=SensorDeviceClass.PM1,
+        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: d.state.pm1,
+        supported_fn=lambda d: d.supports_pm1,
+    ),
+    OpenixSensorDescription(
         key="pm25",
         translation_key="pm25",
         device_class=SensorDeviceClass.PM25,
@@ -53,6 +64,33 @@ SENSOR_DESCRIPTIONS: tuple[OpenixSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: d.state.pm25,
         supported_fn=lambda d: d.supports_pm25,
+    ),
+    OpenixSensorDescription(
+        key="pm10",
+        translation_key="pm10",
+        device_class=SensorDeviceClass.PM10,
+        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: d.state.pm10,
+        supported_fn=lambda d: d.supports_pm10,
+    ),
+    OpenixSensorDescription(
+        key="co2",
+        translation_key="co2",
+        device_class=SensorDeviceClass.CO2,
+        native_unit_of_measurement=CONCENTRATION_PARTS_PER_MILLION,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: d.state.co2,
+        supported_fn=lambda d: d.supports_co2,
+    ),
+    OpenixSensorDescription(
+        key="fan_rpm",
+        translation_key="fan_rpm",
+        native_unit_of_measurement=REVOLUTIONS_PER_MINUTE,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda d: d.state.fan_rpm,
+        supported_fn=lambda d: d.supports_fan_rpm,
     ),
     OpenixSensorDescription(
         key="air_purification_index",
