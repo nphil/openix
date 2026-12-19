@@ -512,6 +512,8 @@ class OpenixHub:
             s.mode,
             s.fan_speed,
             s.plasmawave,
+            s.child_lock,
+            s.display_brightness,
             s.air_quality,
             s.filter_hours,
             s.rated_hours,
@@ -827,3 +829,11 @@ class OpenixHub:
 
     async def async_set_plasmawave(self, device_id: str, on: bool) -> None:
         await self._async_run(self.mqtt_server.async_set_plasmawave(device_id, on))
+
+    async def async_set_child_lock(self, device_id: str, locked: bool) -> None:
+        await self._async_run(self.mqtt_server.async_set_child_lock(device_id, locked))
+
+    async def async_set_display_brightness(self, device_id: str, level: str) -> None:
+        await self._async_run(
+            self.mqtt_server.async_set_display_brightness(device_id, level)
+        )

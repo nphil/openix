@@ -266,6 +266,20 @@
       },
       "restore_after_power_loss": {
         "name": "Restore after power outage"
+      },
+      "child_lock": {
+        "name": "Child lock"
+      }
+    },
+    "select": {
+      "display_brightness": {
+        "name": "Display brightness",
+        "state": {
+          "off": "Off",
+          "low": "Low",
+          "medium": "Medium",
+          "high": "High"
+        }
       }
     },
     "sensor": {
@@ -274,8 +288,15 @@
         "state": {
           "good": "Good",
           "fair": "Fair",
-          "poor": "Poor"
+          "poor": "Poor",
+          "very_poor": "Very poor"
         }
+      },
+      "pm25": {
+        "name": "PM2.5"
+      },
+      "air_purification_index": {
+        "name": "Air purification index"
       },
       "air_quality_raw": {
         "name": "Air quality sensor"

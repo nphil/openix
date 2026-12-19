@@ -65,11 +65,16 @@ ATTR_MODE = "A03"
 ATTR_FAN = "A04"
 ATTR_INDICATOR = "A05"
 ATTR_PLASMA = "A07"
+ATTR_CHILD_LOCK = "A08"
+ATTR_DISPLAY_BRIGHTNESS = "A16"
 ATTR_FILTER_HOURS = "A21"
 ATTR_RATED_HOURS = "P01"
+ATTR_PM25_LEVEL = "S03"
+ATTR_PM25 = "S04"
 ATTR_AQI_LEVEL = "S07"
 ATTR_AQI_RAW = "S08"
 ATTR_AMBIENT_LIGHT = "S14"
+ATTR_AIR_PURIFICATION_INDEX = "S18"
 ATTR_WIFI_VER = "V01"
 ATTR_MCU_VER = "V02"
 
@@ -105,7 +110,17 @@ AQI_CODE_TO_LEVEL: dict[str, str] = {
     "01": "good",
     "02": "fair",
     "03": "poor",
+    "04": "very_poor",
 }
+
+BRIGHTNESS_OPTIONS = ["off", "low", "medium", "high"]
+BRIGHTNESS_TO_CODE: dict[str, str] = {
+    "off": "0",
+    "low": "30",
+    "medium": "70",
+    "high": "100",
+}
+CODE_TO_BRIGHTNESS: dict[str, str] = {v: k for k, v in BRIGHTNESS_TO_CODE.items()}
 
 # Dispatcher signals
 SIGNAL_DEVICE_NEW = f"{DOMAIN}_device_new"

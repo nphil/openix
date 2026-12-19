@@ -14,11 +14,25 @@
       },
       "restore_after_power_loss": {
         "default": "mdi:restart"
+      },
+      "child_lock": {
+        "default": "mdi:lock"
+      }
+    },
+    "select": {
+      "display_brightness": {
+        "default": "mdi:brightness-6"
       }
     },
     "sensor": {
       "air_quality": {
         "default": "mdi:air-filter"
+      },
+      "pm25": {
+        "default": "mdi:blur"
+      },
+      "air_purification_index": {
+        "default": "mdi:air-purifier"
       },
       "air_quality_raw": {
         "default": "mdi:molecule"

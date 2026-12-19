@@ -164,6 +164,47 @@ def test_purifier_state_persistence_roundtrip() -> None:
     assert fallback.rated_hours == 6480
 
 
+def test_winix_c710_attributes_and_persistence() -> None:
+    st = PurifierState()
+    apply_winix_event(
+        st,
+        "A210",
+        {
+            "A02": "1",
+            "A03": "01",
+            "A04": "01",
+            "A05": "01",
+            "A07": "1",
+            "A08": "1",
+            "A16": "70",
+            "A21": "12",
+            "S03": "04",
+            "S04": "38",
+            "S14": "34",
+            "S18": "82",
+        },
+    )
+    assert st.has_status is True
+    assert st.child_lock is True
+    assert st.display_brightness == "medium"
+    assert st.air_quality == "very_poor"
+    assert st.pm25 == 38
+    assert st.air_purification_index == 82
+
+    # A220 updates numeric PM2.5 (S04) & API (S18) without overwriting S03 enum
+    apply_winix_event(st, "A220", {"S03": "1.0", "S04": "9", "S14": "40", "S18": "96"})
+    assert st.air_quality == "very_poor"
+    assert st.pm25 == 9
+    assert st.air_purification_index == 96
+
+    restored = PurifierState.from_dict(st.to_dict())
+    assert restored.child_lock is True
+    assert restored.display_brightness == "medium"
+    assert restored.air_quality == "very_poor"
+    assert restored.pm25 == 9
+    assert restored.air_purification_index == 96
+
+
 def test_build_a211_command() -> None:
     raw = build_a211_command("dev123", "Air01", "A04", "05")
     obj = json.loads(raw.decode("utf-8"))
