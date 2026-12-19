@@ -51,12 +51,13 @@ class OpenixEntity(Entity):
             if dev and dev.mac_hint
             else set()
         )
+        model = dev.model_id if dev and dev.model_id else "C545"
         return DeviceInfo(
             identifiers={(DOMAIN, self.device_id)},
             connections=connections,
             manufacturer="Winix",
-            model="C545",
-            name=f"Winix C545 {short}",
+            model=model,
+            name=f"Winix {model} {short}",
             sw_version=dev.sw_version if dev else None,
         )
 

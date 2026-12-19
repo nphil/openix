@@ -445,13 +445,14 @@ async def test_subscribe_grants_at_most_qos1_and_rejects_foreign_topics(rig: Rig
     codes = await link.subscribe(
         (control_topic(), 2),
         ("Winix/Control/Air01/C545/#", 1),
-        ("Winix/Control/Air01/C100/OTHER", 1),
+        ("Winix/Control/Air01/C545/a/b", 1),
         ("#", 0),
         ("Winix/Event/Air01/C545/x", 1),
-        (control_topic("SECOND"), 0),
+        ("Winix/Control/Air01/C710_US/SECOND", 0),
     )
     assert codes == [1, 0x80, 0x80, 0x80, 0x80, 0]
     assert set(rig.server.devices) == {DEV, "SECOND"}  # nothing bound for the rejected ones
+    assert rig.server.devices["SECOND"].model_id == "C710_US"
     assert dev_of(rig).connected
 
 

@@ -345,12 +345,14 @@ class OpenixHub:
         device_id: str,
         *,
         mac_hint: str = "",
+        model_id: str | None = None,
         wifi_version: str | None = None,
         mcu_version: str | None = None,
     ) -> OpenixDevice:
         return self.mqtt_server.seed_device(
             device_id,
             mac_hint=mac_hint,
+            model_id=model_id,
             wifi_version=wifi_version,
             mcu_version=mcu_version,
         )
@@ -488,9 +490,11 @@ class OpenixHub:
                 if isinstance(raw_state, dict)
                 else None
             )
+            raw_model = entry.get("model_id")
             self.mqtt_server.seed_device(
                 dev_id,
                 mac_hint=str(entry.get("mac_hint", "")),
+                model_id=str(raw_model) if isinstance(raw_model, str) and raw_model else None,
                 restored_state=restored,
                 restore_after_power_loss=bool(entry.get("restore_after_power_loss", True)),
             )
@@ -501,6 +505,7 @@ class OpenixHub:
         s = dev.state
         return (
             dev.mac_hint,
+            dev.model_id,
             dev.restore_after_power_loss,
             s.has_status,
             s.power,
@@ -520,6 +525,7 @@ class OpenixHub:
             "devices": {
                 dev_id: {
                     "mac_hint": dev.mac_hint,
+                    "model_id": dev.model_id,
                     "restore_after_power_loss": dev.restore_after_power_loss,
                     "state": dev.state.to_dict(),
                 }

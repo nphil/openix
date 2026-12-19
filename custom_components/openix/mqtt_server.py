@@ -244,6 +244,7 @@ class OpenixMqttServer:
         device_id: str,
         *,
         mac_hint: str = "",
+        model_id: str | None = None,
         wifi_version: str | None = None,
         mcu_version: str | None = None,
         restored_state: PurifierState | None = None,
@@ -252,10 +253,17 @@ class OpenixMqttServer:
         """Pre-register a known purifier from storage / HA device registry on startup."""
         dev = self.devices.get(device_id)
         if dev is None:
-            dev = OpenixDevice(device_id=device_id, mac_hint=mac_hint)
+            dev = OpenixDevice(
+                device_id=device_id,
+                mac_hint=mac_hint,
+                model_id=model_id or "C545",
+            )
             self.devices[device_id] = dev
-        elif mac_hint and not dev.mac_hint:
-            dev.mac_hint = mac_hint
+        else:
+            if mac_hint and not dev.mac_hint:
+                dev.mac_hint = mac_hint
+            if model_id and dev.model_id == "C545":
+                dev.model_id = model_id
 
         if restored_state is not None and not dev.state.has_status:
             dev.state = restored_state
@@ -420,11 +428,12 @@ class OpenixMqttServer:
                     for topic, qos in topics:
                         m = CONTROL_TOPIC_RE.match(topic)
                         if m:
-                            group_id, dev_id = m.group(1), m.group(2)
+                            group_id, model_id, dev_id = m.group(1), m.group(2), m.group(3)
                             control_topic = topic
                             bound_device = self._bind_device(
                                 device_id=dev_id,
                                 device_group=group_id,
+                                model_id=model_id,
                                 control_topic=topic,
                                 writer=writer,
                                 peer_ip=peer_ip,
@@ -510,6 +519,7 @@ class OpenixMqttServer:
         *,
         device_id: str,
         device_group: str,
+        model_id: str = "C545",
         control_topic: str,
         writer: asyncio.StreamWriter,
         peer_ip: str,
@@ -519,7 +529,7 @@ class OpenixMqttServer:
         is_new = device_id not in self.devices
         dev = self.devices.get(device_id)
         if dev is None:
-            dev = OpenixDevice(device_id=device_id)
+            dev = OpenixDevice(device_id=device_id, model_id=model_id)
             self.devices[device_id] = dev
 
         # Close any superseded socket cleanly
@@ -530,6 +540,8 @@ class OpenixMqttServer:
             self._fail_pending(dev)
 
         dev.device_group = device_group
+        if model_id:
+            dev.model_id = model_id
         dev.control_topic = control_topic
         dev.writer = writer
         dev.peer_ip = peer_ip
@@ -554,7 +566,8 @@ class OpenixMqttServer:
             dev.resume_candidate = None
 
         _LOGGER.info(
-            "Winix C545 %s subscribed from %s (cn=%s)",
+            "Winix %s %s subscribed from %s (cn=%s)",
+            dev.model_id,
             device_id,
             peer_ip,
             client_cn or "<none>",
@@ -594,10 +607,10 @@ class OpenixMqttServer:
         dev_group = values.get("deviceGroup")
         model_id = values.get("modelId")
         api_no = str(values.get("apiNo", ""))
-        if not dev_id or not dev_group or model_id != "C545":
+        if not dev_id or not dev_group or not isinstance(model_id, str) or not model_id:
             return bound_device
 
-        suffix = f"{dev_group}/C545/{dev_id}"
+        suffix = f"{dev_group}/{model_id}/{dev_id}"
         expected_control = f"Winix/Control/{suffix}"
         if control_topic and control_topic != expected_control:
             return bound_device
@@ -606,6 +619,7 @@ class OpenixMqttServer:
             bound_device = self._bind_device(
                 device_id=str(dev_id),
                 device_group=str(dev_group),
+                model_id=model_id,
                 control_topic=expected_control,
                 writer=writer,
                 peer_ip=peer_ip,
@@ -616,7 +630,7 @@ class OpenixMqttServer:
         bound_device.last_seen = time.time()
 
         if topic == f"Winix/Conn/{suffix}" and api_no == "A100":
-            _LOGGER.debug("Winix C545 %s ready (A100)", bound_device.device_id)
+            _LOGGER.debug("Winix %s %s ready (A100)", bound_device.model_id, bound_device.device_id)
             self._notify(bound_device)
             return bound_device
 
@@ -626,6 +640,14 @@ class OpenixMqttServer:
         attrs = values.get("attributes")
         if not isinstance(attrs, dict):
             return bound_device
+
+        _LOGGER.debug(
+            "Winix %s %s event %s attrs=%s",
+            bound_device.model_id,
+            bound_device.device_id,
+            api_no,
+            attrs,
+        )
 
         matched = apply_winix_event(bound_device.state, api_no, attrs)
 
