@@ -33,6 +33,7 @@ from .const import (
     DEFAULT_PAIRING_TIMEOUT_S,
     DOMAIN,
     RECONNECT_GRACE_S,
+    SIGNAL_DEVICE_FEATURES,
     SIGNAL_DEVICE_NEW,
     SIGNAL_DEVICE_REMOVED,
     SIGNAL_DEVICE_UPDATE,
@@ -293,6 +294,7 @@ class OpenixHub:
             bind_host=mqtt_host,
             port=mqtt_port,
             on_device_new=self._on_device_new,
+            on_device_features=self._on_device_features,
             on_device_update=self._on_device_update,
             on_pairing_device_connected=self._on_pairing_device_connected,
             on_power_outage_boot=self._on_power_outage_boot,
@@ -520,6 +522,7 @@ class OpenixHub:
             s.wifi_version,
             s.mcu_version,
             s.indicator_code,
+            tuple(sorted(s.seen_attributes)),
         )
 
     def _state_payload(self) -> dict[str, Any]:
@@ -661,6 +664,9 @@ class OpenixHub:
 
     def _on_device_new(self, dev: OpenixDevice) -> None:
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_NEW, dev.device_id)
+
+    def _on_device_features(self, dev: OpenixDevice) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_DEVICE_FEATURES, dev.device_id)
 
     def _on_device_update(self, dev: OpenixDevice) -> None:
         if not self._stopped:

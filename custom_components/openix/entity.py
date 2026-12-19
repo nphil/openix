@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     DOMAIN,
+    SIGNAL_DEVICE_FEATURES,
     SIGNAL_DEVICE_NEW,
     SIGNAL_DEVICE_REMOVED,
     SIGNAL_DEVICE_UPDATE,
@@ -81,26 +82,36 @@ def register_platform_devices(
     async_add_entities: AddEntitiesCallback,
     factory: Callable[[OpenixHub, str], Sequence[Entity]],
 ) -> None:
-    """Register entities for existing and future connected purifiers."""
+    """Register entities for existing, future, and dynamically-discovered purifier features."""
     hub = entry.runtime_data
-    added: set[str] = set()
+    added_ids: dict[str, set[str]] = {}
 
     @callback
-    def _add_for_device(device_id: str) -> None:
-        if device_id in added:
-            return
-        added.add(device_id)
-        async_add_entities(factory(hub, device_id))
+    def _sync_device(device_id: str) -> None:
+        seen = added_ids.setdefault(device_id, set())
+        new_entities: list[Entity] = []
+        for ent in factory(hub, device_id):
+            uid = ent.unique_id or ""
+            if uid and uid in seen:
+                continue
+            if uid:
+                seen.add(uid)
+            new_entities.append(ent)
+        if new_entities:
+            async_add_entities(new_entities)
 
     for device_id in list(hub.devices):
-        _add_for_device(device_id)
+        _sync_device(device_id)
 
     @callback
     def _forget_device(device_id: str) -> None:
-        added.discard(device_id)
+        added_ids.pop(device_id, None)
 
     entry.async_on_unload(
-        async_dispatcher_connect(hass, SIGNAL_DEVICE_NEW, _add_for_device)
+        async_dispatcher_connect(hass, SIGNAL_DEVICE_NEW, _sync_device)
+    )
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, SIGNAL_DEVICE_FEATURES, _sync_device)
     )
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_DEVICE_REMOVED, _forget_device)

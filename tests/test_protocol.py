@@ -203,6 +203,40 @@ def test_winix_c710_attributes_and_persistence() -> None:
     assert restored.air_quality == "very_poor"
     assert restored.pm25 == 9
     assert restored.air_purification_index == 96
+    assert {"A08", "A16", "S03", "S04", "S18"}.issubset(restored.seen_attributes)
+
+
+def test_experimental_winix_sensors_and_seen_attributes() -> None:
+    st = PurifierState()
+    apply_winix_event(
+        st,
+        "A210",
+        {
+            "A02": "1",
+            "A03": "01",
+            "A04": "02",
+            "S02": "4",
+            "S04": "11",
+            "S05": "02",
+            "S06": "19",
+            "S15": "840",
+            "S17": "520",
+        },
+    )
+    assert st.pm1 == 4
+    assert st.pm25 == 11
+    assert st.pm10 == 19
+    assert st.air_quality == "fair"
+    assert st.fan_rpm == 840
+    assert st.co2 == 520
+    assert {"S02", "S04", "S05", "S06", "S15", "S17"}.issubset(st.seen_attributes)
+
+    restored = PurifierState.from_dict(st.to_dict())
+    assert restored.pm1 == 4
+    assert restored.pm10 == 19
+    assert restored.fan_rpm == 840
+    assert restored.co2 == 520
+    assert restored.seen_attributes == st.seen_attributes
 
 
 def test_build_a211_command() -> None:

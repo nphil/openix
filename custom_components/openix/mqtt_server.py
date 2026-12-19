@@ -163,23 +163,49 @@ class OpenixDevice:
 
     @property
     def supports_child_lock(self) -> bool:
-        return self.state.child_lock is not None or self.model_id.upper().startswith("C710")
+        return (
+            self.state.child_lock is not None
+            or "A08" in self.state.seen_attributes
+            or self.model_id.upper().startswith("C710")
+        )
 
     @property
     def supports_display_brightness(self) -> bool:
         return (
             self.state.display_brightness is not None
+            or "A16" in self.state.seen_attributes
             or self.model_id.upper().startswith("C710")
         )
 
     @property
+    def supports_pm1(self) -> bool:
+        return self.state.pm1 is not None or "S02" in self.state.seen_attributes
+
+    @property
     def supports_pm25(self) -> bool:
-        return self.state.pm25 is not None or self.model_id.upper().startswith("C710")
+        return (
+            self.state.pm25 is not None
+            or "S04" in self.state.seen_attributes
+            or self.model_id.upper().startswith("C710")
+        )
+
+    @property
+    def supports_pm10(self) -> bool:
+        return self.state.pm10 is not None or "S06" in self.state.seen_attributes
+
+    @property
+    def supports_co2(self) -> bool:
+        return self.state.co2 is not None or "S17" in self.state.seen_attributes
+
+    @property
+    def supports_fan_rpm(self) -> bool:
+        return self.state.fan_rpm is not None or "S15" in self.state.seen_attributes
 
     @property
     def supports_air_purification_index(self) -> bool:
         return (
             self.state.air_purification_index is not None
+            or "S18" in self.state.seen_attributes
             or self.model_id.upper().startswith("C710")
         )
 
@@ -187,7 +213,8 @@ class OpenixDevice:
     def supports_gas_sensor(self) -> bool:
         return (
             self.state.air_quality_raw is not None
-            or not self.model_id.upper().startswith("C710")
+            or "S08" in self.state.seen_attributes
+            or self.model_id.upper().startswith("C545")
         )
 
     def alloc_packet_id(self) -> int:
@@ -251,6 +278,7 @@ class OpenixMqttServer:
         bind_host: str = "0.0.0.0",
         port: int = 8884,
         on_device_new: Callable[[OpenixDevice], None] | None = None,
+        on_device_features: Callable[[OpenixDevice], None] | None = None,
         on_device_update: Callable[[OpenixDevice], None] | None = None,
         on_pairing_device_connected: Callable[[OpenixDevice], None] | None = None,
         on_power_outage_boot: Callable[[OpenixDevice, PowerOutageSnapshot], None] | None = None,
@@ -259,6 +287,7 @@ class OpenixMqttServer:
         self.bind_host = bind_host
         self.port = port
         self._on_device_new = on_device_new
+        self._on_device_features = on_device_features
         self._on_device_update = on_device_update
         self._on_pairing_device_connected = on_pairing_device_connected
         self._on_power_outage_boot = on_power_outage_boot
@@ -681,7 +710,10 @@ class OpenixMqttServer:
             attrs,
         )
 
+        seen_before = len(bound_device.state.seen_attributes)
         matched = apply_winix_event(bound_device.state, api_no, attrs)
+        if len(bound_device.state.seen_attributes) > seen_before and self._on_device_features:
+            self._on_device_features(bound_device)
 
         # Detect cold boot after a power outage: Winix C545 emits A240 (version/lifetime,
         # sent only on boot) AND an initial A210 with A02="0" (hardware defaults to OFF).
