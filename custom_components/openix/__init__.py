@@ -133,7 +133,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> bo
                     break
             for domain, ident in dev_entry.identifiers:
                 if domain == DOMAIN:
-                    hub.seed_device(ident, mac_hint=mac)
+                    hub.seed_device(ident, mac_hint=mac, model_id=dev_entry.model or None)
 
         async def _on_stop(_event: Event) -> None:
             await hub.async_stop()

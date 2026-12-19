@@ -9,7 +9,7 @@
  * - Follows the active Home Assistant theme (dark, light, flat or glass).
  */
 
-const CARD_VERSION = "0.3.0";
+const CARD_VERSION = "0.3.1";
 
 const AQI_LABEL = { good: "Good", fair: "Fair", poor: "Poor" };
 

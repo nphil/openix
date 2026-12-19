@@ -50,7 +50,7 @@ MQTT_PINGRESP = 13
 MQTT_DISCONNECT = 14
 
 MAX_MQTT_PACKET_SIZE = 65536
-CONTROL_TOPIC_RE = re.compile(r"^Winix/Control/([^/+#]+)/C545/([^/+#]+)$")
+CONTROL_TOPIC_RE = re.compile(r"^Winix/Control/([^/+#]+)/([^/+#]+)/([^/+#]+)$")
 
 
 # ---------------------------------------------------------------------------
