@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<h3 align="center">100% Local Home Assistant Integration for Winix C545 Air Purifiers</h3>
+<h3 align="center">100% Local Home Assistant Integration for Winix C545 &amp; C710 Air Purifiers</h3>
 
 <p align="center">
   Control your Winix C545 locally over TLS 1.2 + mTLS — <strong>without opening the case, flashing firmware, using the Winix Smart app, or creating a Winix account.</strong>
@@ -124,10 +124,15 @@ Hidden network, or the list does not show yours? Choose `0) My network is not li
 | `fan` | *(Purifier)* | Power, 4 speeds (`Low`, `Medium`, `High`, `Turbo` = 25 / 50 / 75 / 100 %), one preset (`Auto`). In Auto the percentage shows the speed the purifier picked; a fixed speed has no preset. |
 | `switch` | **Sleep mode** | The purifier's quiet night mode (slowest fan, PlasmaWave off, lights dimmed). Turning it off returns to Auto; picking a speed or Auto also ends it. Kept separate from the fan so it only appears in Apple Home if you add it there. |
 | `switch` | **PlasmaWave** | Toggle Winix PlasmaWave ionization |
+| `switch` | **Sleep mode** | Quietest fan setting below Low–Turbo (kept as a switch for clean Apple HomeKit support) |
+| `switch` | **Child lock** | Lock/unlock physical panel buttons (`A08`, C710 & supported models) |
 | `switch` | **Restore after power outage** | Automatically resumes the purifier's previous mode/speed after a power outage cold boot (configuration, default on) |
-| `sensor` | **Air quality** | `Good`, `Fair`, `Poor` (matches front/top LED indicator) |
+| `select` | **Display brightness** | Panel LED brightness: `Off`, `Low` (30%), `Medium` (70%), `High` (100%) (`A16`, C710 & supported models) |
+| `sensor` | **Air quality** | `Good`, `Fair`, `Poor`, `Very poor` (matches front/top LED indicator; `S07` on C545, `S03` on C710) |
+| `sensor` | **PM2.5** | Laser PM2.5 reading in `µg/m³` (`S04`, C710 & supported models) |
+| `sensor` | **Air purification index** | Overall indoor air cleanliness `%` (`S18`, C710 & supported models) |
 | `sensor` | **Filter life** | Remaining HEPA filter lifetime (`%`) |
-| `sensor` | **Air quality sensor** | Raw particle/odor sensor reading (`S08`) |
+| `sensor` | **Air quality sensor** | Raw particle/odor sensor reading (`S08`, C545) |
 | `sensor` | **Ambient light** | Raw ambient light sensor reading (`S14`, diagnostic) |
 | `sensor` | **Filter hours** | Cumulative filter operating hours (`A21`, diagnostic) |
 | `binary_sensor` | **Filter replacement** | Problem alert when operating hours reach rated lifetime |

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
@@ -79,7 +79,7 @@ def register_platform_devices(
     hass: HomeAssistant,
     entry: OpenixConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    factory: Callable[[OpenixHub, str], list[Entity]],
+    factory: Callable[[OpenixHub, str], Sequence[Entity]],
 ) -> None:
     """Register entities for existing and future connected purifiers."""
     hub = entry.runtime_data

@@ -64,6 +64,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 PLATFORMS: list[Platform] = [
     Platform.FAN,
     Platform.SWITCH,
+    Platform.SELECT,
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
 ]

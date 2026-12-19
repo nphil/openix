@@ -24,10 +24,13 @@ from typing import Any
 
 from .certs import OpenixCertStore
 from .const import (
+    ATTR_CHILD_LOCK,
+    ATTR_DISPLAY_BRIGHTNESS,
     ATTR_FAN,
     ATTR_MODE,
     ATTR_PLASMA,
     ATTR_POWER,
+    BRIGHTNESS_TO_CODE,
     DEFAULT_CLIENT_IDLE_TIMEOUT_S,
     DEFAULT_COMMAND_TIMEOUT_S,
     DEFAULT_HANDSHAKE_TIMEOUT_S,
@@ -157,6 +160,35 @@ class OpenixDevice:
         raw = self.mac_hint or self.device_id
         clean = "".join(ch for ch in raw if ch.isalnum())
         return clean[-4:].upper() if len(clean) >= 4 else raw.upper()
+
+    @property
+    def supports_child_lock(self) -> bool:
+        return self.state.child_lock is not None or self.model_id.upper().startswith("C710")
+
+    @property
+    def supports_display_brightness(self) -> bool:
+        return (
+            self.state.display_brightness is not None
+            or self.model_id.upper().startswith("C710")
+        )
+
+    @property
+    def supports_pm25(self) -> bool:
+        return self.state.pm25 is not None or self.model_id.upper().startswith("C710")
+
+    @property
+    def supports_air_purification_index(self) -> bool:
+        return (
+            self.state.air_purification_index is not None
+            or self.model_id.upper().startswith("C710")
+        )
+
+    @property
+    def supports_gas_sensor(self) -> bool:
+        return (
+            self.state.air_quality_raw is not None
+            or not self.model_id.upper().startswith("C710")
+        )
 
     def alloc_packet_id(self) -> int:
         pid = self.next_packet_id
@@ -816,6 +848,17 @@ class OpenixMqttServer:
     async def async_set_plasmawave(self, device_id: str, on: bool) -> None:
         async with self._operation(device_id) as dev:
             await self._step(dev, ATTR_PLASMA, "1" if on else "0")
+
+    async def async_set_child_lock(self, device_id: str, locked: bool) -> None:
+        async with self._operation(device_id) as dev:
+            await self._step(dev, ATTR_CHILD_LOCK, "1" if locked else "0")
+
+    async def async_set_display_brightness(self, device_id: str, level: str) -> None:
+        code = BRIGHTNESS_TO_CODE.get(level)
+        if code is None:
+            raise ValueError(f"Unsupported display brightness: {level!r}")
+        async with self._operation(device_id) as dev:
+            await self._step(dev, ATTR_DISPLAY_BRIGHTNESS, code)
 
     async def async_set_auto(self, device_id: str) -> None:
         """Switch to Auto mode, powering on first if needed."""

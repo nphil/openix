@@ -9,9 +9,15 @@
  * - Follows the active Home Assistant theme (dark, light, flat or glass).
  */
 
-const CARD_VERSION = "0.3.1";
+const CARD_VERSION = "0.4.0";
 
-const AQI_LABEL = { good: "Good", fair: "Fair", poor: "Poor" };
+const AQI_LABEL = { good: "Good", fair: "Fair", poor: "Poor", very_poor: "Very poor" };
+const BRIGHTNESS_LEVELS = [
+  { id: "off", label: "Off" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Med" },
+  { id: "high", label: "High" },
+];
 
 // flow: seconds per airflow cycle (0 = no flow), strength: stream opacity
 const SPEEDS = {
@@ -157,6 +163,11 @@ const STYLES = `
 :host([data-aqi="good"]) { --ox-aqi: var(--ox-good); }
 :host([data-aqi="fair"]) { --ox-aqi: var(--ox-fair); }
 :host([data-aqi="poor"]) { --ox-aqi: var(--ox-poor); }
+:host([data-aqi="very_poor"]) { --ox-aqi: var(--ox-poor); }
+.ox-bright-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+.ox-bright-btn { appearance: none; border: 1px solid var(--ox-border); background: var(--ox-surface); color: var(--primary-text-color); border-radius: 10px; padding: 7px 6px; font: inherit; font-size: 0.82rem; font-weight: 500; cursor: pointer; }
+.ox-bright-btn[aria-checked="true"] { background: var(--ox-accent); color: var(--ox-accent-ink); border-color: transparent; font-weight: 600; }
+.ox-bright-btn:disabled { opacity: 0.45; cursor: default; }
 
 *, *::before, *::after { box-sizing: border-box; }
 
@@ -599,6 +610,8 @@ class OpenixCard extends HTMLElement {
       const sensorKeys = {
         air_quality: "airQuality",
         air_quality_raw: "airRaw",
+        pm25: "pm25",
+        air_purification_index: "api",
         ambient_light: "ambientLight",
         filter_life: "filterLife",
         filter_hours: "filterHours",
@@ -610,6 +623,9 @@ class OpenixCard extends HTMLElement {
           if (key === "plasmawave") out.plasmawave = eid;
           else if (key === "restore_after_power_loss") out.restore = eid;
           else if (key === "sleep_mode") out.sleep = eid;
+          else if (key === "child_lock") out.childLock = eid;
+        } else if (eid.startsWith("select.") && key === "display_brightness") {
+          out.brightness = eid;
         } else if (eid.startsWith("sensor.") && sensorKeys[key]) {
           out[sensorKeys[key]] = eid;
         } else if (eid.startsWith("binary_sensor.")) {
@@ -653,6 +669,8 @@ class OpenixCard extends HTMLElement {
     let auto = on && (attrs.preset_mode === "auto" || attrs.operating_mode === "auto");
     let plasma = sib.plasmawave ? states[sib.plasmawave]?.state === "on" : Boolean(attrs.plasmawave);
     let restore = sib.restore ? states[sib.restore]?.state === "on" : null;
+    let childLock = sib.childLock ? states[sib.childLock]?.state === "on" : null;
+    let brightness = sib.brightness ? raw(sib.brightness) : attrs.display_brightness ?? null;
 
     // Optimistic state: a tap shows its result at once, the purifier confirms ~100 ms later
     const p = this._pending;
@@ -671,6 +689,10 @@ class OpenixCard extends HTMLElement {
         plasma = p.value;
       } else if (p.kind === "restore") {
         restore = p.value;
+      } else if (p.kind === "childLock") {
+        childLock = p.value;
+      } else if (p.kind === "brightness") {
+        brightness = p.value;
       }
     }
 
@@ -690,8 +712,12 @@ class OpenixCard extends HTMLElement {
       modeId: !on ? null : auto ? "auto" : speed === "sleep" ? "sleep" : speed,
       plasma,
       restore,
+      childLock,
+      brightness,
       aqi: AQI_LABEL[aqiState] ? aqiState : null,
       airRaw: num(sib.airRaw),
+      pm25: num(sib.pm25) ?? (typeof attrs.pm25 === "number" ? attrs.pm25 : null),
+      api: num(sib.api) ?? (typeof attrs.air_purification_index === "number" ? attrs.air_purification_index : null),
       ambientLight: num(sib.ambientLight),
       filterLife: filterLife === null ? null : Math.max(0, Math.min(100, Math.round(filterLife))),
       filterHours: num(sib.filterHours),
@@ -757,6 +783,10 @@ class OpenixCard extends HTMLElement {
       matched = (states[sib.plasmawave]?.state === "on") === p.value;
     } else if (p.kind === "restore") {
       matched = (states[sib.restore]?.state === "on") === p.value;
+    } else if (p.kind === "childLock") {
+      matched = (states[sib.childLock]?.state === "on") === p.value;
+    } else if (p.kind === "brightness") {
+      matched = states[sib.brightness]?.state === p.value;
     }
     if (matched) this._clearPending();
   }
@@ -796,11 +826,25 @@ class OpenixCard extends HTMLElement {
 
   _toggleSwitch(kind) {
     const m = this._model();
-    const entityId = kind === "plasma" ? m.sib.plasmawave : m.sib.restore;
+    const entityId =
+      kind === "plasma" ? m.sib.plasmawave : kind === "childLock" ? m.sib.childLock : m.sib.restore;
     if (!entityId) return;
     if (kind === "plasma" && (m.link !== "ok" || !m.on)) return;
-    const target = !(kind === "plasma" ? m.plasma : m.restore);
+    if (kind === "childLock" && m.link !== "ok") return;
+    const current = kind === "plasma" ? m.plasma : kind === "childLock" ? m.childLock : m.restore;
+    const target = !current;
     this._call("switch", target ? "turn_on" : "turn_off", { entity_id: entityId }, { kind, value: target });
+  }
+
+  _selectBrightness(level) {
+    const m = this._model();
+    if (!m.sib.brightness || m.link !== "ok") return;
+    this._call(
+      "select",
+      "select_option",
+      { entity_id: m.sib.brightness, option: level },
+      { kind: "brightness", value: level }
+    );
   }
 
   // ---------------------------------------------------------------- DOM
@@ -868,6 +912,22 @@ class OpenixCard extends HTMLElement {
               )
               .join("")}
           </div>
+          <div class="ox-facts ox-brightness-box" hidden>
+            <div class="ox-fact" style="display:block">
+              <span class="ox-fact-label">Display brightness</span>
+              <div class="ox-bright-row" role="radiogroup" aria-label="Display brightness">
+                ${BRIGHTNESS_LEVELS.map(
+                  (lvl) => `<button class="ox-bright-btn" type="button" role="radio" data-brightness="${lvl.id}">${lvl.label}</button>`
+                ).join("")}
+              </div>
+            </div>
+          </div>
+          <div class="ox-facts ox-childlock-box" hidden>
+            <div class="ox-fact">
+              <span class="ox-fact-label">Child lock</span>
+              <button class="ox-switch ox-childlock" type="button" role="switch" aria-label="Child lock"></button>
+            </div>
+          </div>
           <div class="ox-facts ox-restore-box">
             <div class="ox-fact">
               <span class="ox-fact-label">Turn back on after a power cut</span>
@@ -896,6 +956,10 @@ class OpenixCard extends HTMLElement {
       details: Object.fromEntries(
         [...root.querySelectorAll("[data-detail]")].map((node) => [node.dataset.detail, node])
       ),
+      brightnessBox: $(".ox-brightness-box"),
+      brightnessBtns: [...root.querySelectorAll("[data-brightness]")],
+      childLockBox: $(".ox-childlock-box"),
+      childLock: $(".ox-childlock"),
       restoreBox: $(".ox-restore-box"),
       restore: $(".ox-restore"),
     };
@@ -903,7 +967,11 @@ class OpenixCard extends HTMLElement {
 
     el.power.addEventListener("click", () => this._togglePower());
     el.plasma.addEventListener("click", () => this._toggleSwitch("plasma"));
+    el.childLock.addEventListener("click", () => this._toggleSwitch("childLock"));
     el.restore.addEventListener("click", () => this._toggleSwitch("restore"));
+    for (const button of el.brightnessBtns) {
+      button.addEventListener("click", () => this._selectBrightness(button.dataset.brightness));
+    }
     for (const button of el.modes) {
       const mode = MODES.find((item) => item.id === button.dataset.mode);
       button.addEventListener("click", () => this._selectMode(mode));
@@ -947,7 +1015,11 @@ class OpenixCard extends HTMLElement {
     el.power.title = m.on ? "Turn off" : "Turn on";
     el.power.classList.toggle("is-pending", pending?.kind === "power");
 
-    el.aqText.textContent = m.aqi ? AQI_LABEL[m.aqi] : "—";
+    el.aqText.textContent = m.aqi
+      ? `${AQI_LABEL[m.aqi]}${m.pm25 != null ? ` · ${m.pm25} µg/m³` : ""}`
+      : m.pm25 != null
+      ? `${m.pm25} µg/m³`
+      : "—";
 
     const showFilter = this._config.show_filter !== false && m.filterLife != null;
     el.filterFact.hidden = !showFilter;
@@ -978,7 +1050,13 @@ class OpenixCard extends HTMLElement {
     d.link.textContent =
       { ok: "Connected", syncing: "Connected", reconnecting: "Reconnecting…", offline: "Offline", missing: "Not found" }[m.link];
     d.air.textContent = m.aqi
-      ? `${AQI_LABEL[m.aqi]}${m.airRaw != null ? `, sensor reads ${m.airRaw}` : ""}`
+      ? `${AQI_LABEL[m.aqi]}${
+          m.pm25 != null
+            ? ` · ${m.pm25} µg/m³${m.api != null ? ` (${m.api}%)` : ""}`
+            : m.airRaw != null
+            ? `, sensor reads ${m.airRaw}`
+            : ""
+        }`
       : "—";
     d.light.textContent = m.ambientLight != null ? String(m.ambientLight) : "—";
     d.filter.textContent =
@@ -987,6 +1065,16 @@ class OpenixCard extends HTMLElement {
         : "—";
     d.latency.textContent = m.latencyMs != null ? `${m.latencyMs} ms` : "—";
     d.firmware.textContent = m.firmware || "—";
+    el.brightnessBox.hidden = !m.sib.brightness;
+    for (const button of el.brightnessBtns) {
+      button.disabled = !usable;
+      button.setAttribute("aria-checked", String(m.brightness === button.dataset.brightness));
+      button.classList.toggle("is-pending", pending?.kind === "brightness" && pending.value === button.dataset.brightness);
+    }
+    el.childLockBox.hidden = m.childLock == null;
+    el.childLock.disabled = !usable;
+    el.childLock.setAttribute("aria-checked", String(Boolean(m.childLock)));
+    el.childLock.classList.toggle("is-pending", pending?.kind === "childLock");
     el.restoreBox.hidden = m.restore == null;
     el.restore.setAttribute("aria-checked", String(Boolean(m.restore)));
     el.restore.classList.toggle("is-pending", pending?.kind === "restore");
