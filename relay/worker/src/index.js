@@ -25,6 +25,9 @@ const MAX_CSR_BYTES = 16384;
 const MAX_BODY_BYTES = 32768; // same cap as the Python relay's client_max_size
 const ACME_FETCH_TIMEOUT_MS = 20000;
 const ACME_POLL_TIMEOUT_MS = 25000;
+// Home Assistant gives up on /v1/issue after 95 s. One issuance is many ACME requests, so they also
+// share this overall budget: the caller then gets our answer instead of a dropped connection.
+const ISSUE_BUDGET_MS = 80000;
 // AWS documents 0.2 FinalizeOrder requests per second (limits page read 2026-12-22), so two orders
 // within seconds of each other can collide on a shared relay. Such a finalize is retried on the same
 // order at most twice, and only while the wait ends within FINALIZE_RETRY_WINDOW_MS of the first
@@ -62,6 +65,9 @@ const UNPARSABLE_IP_KEY = "unparsable";
 // isolate has its own copy, so these limits are per isolate and approximate, not global (pair
 // them with Cloudflare Rate Limiting Rules in the dashboard, or bind the Durable Object).
 const memoryBuckets = { ip: new Map(), install: new Map(), global: new Map() };
+// Per scope the least recently seen key is dropped beyond this many, so a flood of addresses
+// costs neither memory nor a scan per request.
+const MAX_MEMORY_KEYS = 4000;
 // UTC day of the last near-ceiling / ceiling-hit warning, so each is logged once per day per
 // isolate (best effort: every isolate keeps its own copy).
 const ceilingWarned = { near: -1, hit: -1 };
@@ -503,8 +509,12 @@ function finalizeRetryDelayMs(headers) {
 export async function issueViaAcme(env, hostname, csrDer, rawFetch = fetch) {
   // A stalled ACME server must fail this request promptly with a clear error instead of
   // hanging until the platform kills the Worker (the caller's daily quota is already spent).
-  const fetchImpl = (url, init = {}) =>
-    rawFetch(url, { ...init, signal: AbortSignal.timeout(ACME_FETCH_TIMEOUT_MS) });
+  const giveUpAt = Date.now() + ISSUE_BUDGET_MS;
+  const fetchImpl = (url, init = {}) => {
+    const left = giveUpAt - Date.now();
+    if (left <= 0) throw new Error("Timed out: the ACME server answered too slowly");
+    return rawFetch(url, { ...init, signal: AbortSignal.timeout(Math.min(left, ACME_FETCH_TIMEOUT_MS)) });
+  };
   const dirUrl = String(env.OPENIX_ACME_DIRECTORY || "").trim();
   const keyPem = String(env.OPENIX_ACME_ACCOUNT_KEY_PEM || "").trim();
   if (!dirUrl || !keyPem) {
@@ -672,9 +682,7 @@ function envCount(env, name, fallback) {
  * length that with the base domain would not fit the client's CSR Common Name.
  */
 function readInstallIdHexLen(env, baseDomain) {
-  const raw = env.OPENIX_INSTALL_ID_HEX_LEN;
-  if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_INSTALL_ID_HEX_LEN;
-  const text = String(raw).trim();
+  const text = String(env.OPENIX_INSTALL_ID_HEX_LEN ?? "").trim() || String(DEFAULT_INSTALL_ID_HEX_LEN);
   const n = Number(text);
   if (!/^\d+$/.test(text) || n < MIN_INSTALL_ID_HEX_LEN || n > MAX_INSTALL_ID_HEX_LEN) {
     throw new ConfigError(
@@ -765,23 +773,24 @@ export function rateKeyForIp(ip) {
 
 function liveEvents(map, key, now) {
   const cutoff = now - DAY_MS;
-  if (map.size > 4000) {
-    for (const [k, arr] of map) {
-      if (!arr.length || arr[arr.length - 1] < cutoff) map.delete(k);
-    }
-  }
   const arr = (map.get(key) || []).filter((t) => t >= cutoff);
+  // Re-inserting moves the key to the end, which keeps the Map ordered by last use.
+  map.delete(key);
   map.set(key, arr);
+  if (map.size > MAX_MEMORY_KEYS) map.delete(map.keys().next().value);
   return arr;
 }
 
-/** Sliding 24 h window per isolate (exact, but not shared between isolates). */
+/**
+ * Sliding 24 h window per isolate (exact, but not shared between isolates). Synchronous on purpose:
+ * an await between count and add would let concurrent requests all pass the check first.
+ */
 function memoryCounters() {
   return {
-    async count(scope, key) {
+    count(scope, key) {
       return liveEvents(memoryBuckets[scope], key, Date.now()).length;
     },
-    async add(scope, key) {
+    add(scope, key) {
       const now = Date.now();
       liveEvents(memoryBuckets[scope], key, now).push(now);
     },
@@ -962,6 +971,8 @@ export default {
         service: "openix-cert-relay-worker",
         base_domain: baseDomain,
         acme_configured: Boolean(env.OPENIX_ACME_DIRECTORY && env.OPENIX_ACME_ACCOUNT_KEY_PEM),
+        // "per-isolate" means the Durable Object binding is missing and the limits are approximate.
+        rate_counter: env.OPENIX_RATE_DO ? "shared" : "per-isolate",
       });
     }
 
@@ -1012,10 +1023,10 @@ export default {
       // unauthenticated requests cannot load the shared counter or hammer one hot key.
       // CF-Connecting-IP is set by Cloudflare's edge and cannot be supplied by the caller.
       const ipKey = rateKeyForIp(request.headers.get("CF-Connecting-IP") || "");
-      if ((await memory.count("ip", ipKey)) >= limits.perIp) {
+      if (memory.count("ip", ipKey) >= limits.perIp) {
         return jsonResp({ error: "Rate limit exceeded for IP" }, 429);
       }
-      await memory.add("ip", ipKey);
+      memory.add("ip", ipKey);
 
       let verified;
       try {
@@ -1054,13 +1065,13 @@ export default {
         globalUsedAfter = result.globalUsed;
       } else {
         // Approximate: per-isolate memory counters (the per-IP count was already taken above).
-        if ((await memory.count("install", verified.installId)) >= limits.perInstall) {
+        if (memory.count("install", verified.installId) >= limits.perInstall) {
           return jsonResp({ error: "Daily issuance limit reached for this installation" }, 429);
         }
-        const globalUsed = await memory.count("global", "all");
+        const globalUsed = memory.count("global", "all");
         if (globalUsed >= limits.global) return globalCeilingResp(limits, day);
-        await memory.add("install", verified.installId);
-        await memory.add("global", "all");
+        memory.add("install", verified.installId);
+        memory.add("global", "all");
         globalUsedAfter = globalUsed + 1;
       }
       if (globalUsedAfter >= limits.global * CEILING_WARN_FRACTION && ceilingWarned.near !== day) {

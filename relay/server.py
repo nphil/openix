@@ -55,6 +55,8 @@ _LOGGER = logging.getLogger("openix.relay")
 
 MAX_CLOCK_SKEW_S = 300
 MAX_CSR_BYTES = 16384
+# Home Assistant gives up on /v1/issue after 95 s; answer before that.
+ISSUE_BUDGET_S = 80.0
 DAY_S = 86400.0
 # Hex digits of sha256(pubkey) in the hostname label. 12 hex (48 bits) is within reach of a GPU
 # vanity-key search for a second preimage on one victim's name, so new deployments should use
@@ -381,11 +383,11 @@ class RelayState:
         self.account_meta_path = self.data_dir / "account.json"
 
         self.install_limiter = SlidingWindowLimiter(
-            max_events=int(os.environ.get("OPENIX_RATE_PER_INSTALL_DAY", "5")),
+            max_events=_env_count("OPENIX_RATE_PER_INSTALL_DAY", 5),
             window_s=DAY_S,
         )
         self.ip_limiter = SlidingWindowLimiter(
-            max_events=int(os.environ.get("OPENIX_RATE_PER_IP_DAY", "25")),
+            max_events=_env_count("OPENIX_RATE_PER_IP_DAY", 25),
             window_s=DAY_S,
         )
         # 0 pauses all issuance, the same meaning 0 has for the per-IP and per-install limits.
@@ -629,7 +631,7 @@ def create_app(state: RelayState | None = None) -> web.Application:
         ceiling_warnings.after_charge(relay.global_limiter.count("all"), relay.global_limiter.max_events)
 
         try:
-            result = await relay.issue(hostname, csr_der)
+            result = await asyncio.wait_for(relay.issue(hostname, csr_der), ISSUE_BUDGET_S)
         # Upstream ACME errors carry account and order detail that is the operator's business,
         # not an anonymous caller's: the caller gets a generic message with a short reference,
         # and the full detail is logged under that reference.
