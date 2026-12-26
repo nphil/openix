@@ -111,6 +111,9 @@ print(json.dumps({
   const body = await res.json();
   assert.equal(body.ok, true);
   assert.equal(body.base_domain, "ox.15ch.uk");
+  assert.equal(body.rate_counter, "per-isolate");
+  const shared = await worker.fetch(new Request("https://openix.15ch.uk/health"), { OPENIX_RATE_DO: {} });
+  assert.equal((await shared.json()).rate_counter, "shared");
 }
 
 // 2. /v1/hostname matches Python deterministic derivation byte-for-byte
@@ -869,4 +872,64 @@ await assert.rejects(
   /SAN must contain only|must match/
 );
 
-console.log("[OK] All 29 Cloudflare Worker relay crypto, CSR, body-cap, ACME timeout, finalize-retry, rate-limit and install-id tests passed!");
+// 20. The default length is checked against the Common Name limit too, as the Docker relay does
+{
+  const env = { ...ISSUE_ENV, OPENIX_BASE_DOMAIN: `${"a".repeat(40)}.example.test` }; // 14 + 1 + 53
+  await capture("error", async () => {
+    assert.equal((await worker.fetch(issueRequest(fixtures.good, "203.0.113.92"), env)).status, 500);
+  });
+}
+
+// 21. Without the Durable Object, requests arriving together still cannot overshoot the ceiling of
+// their isolate (a fresh copy of the module has empty counters)
+{
+  const fresh = (await import("./src/index.js?ceiling")).default;
+  const env = { ...ISSUE_ENV, OPENIX_RATE_GLOBAL_DAY: "2", OPENIX_RATE_PER_INSTALL_DAY: "99" };
+  let statuses;
+  await capture("warn", () =>
+    withFetch(acmeOk(), async () => {
+      const burst = Array.from({ length: 8 }, (_, i) => fresh.fetch(issueRequest(fixtures.good, `198.51.100.${i}`), env));
+      statuses = (await Promise.all(burst)).map((r) => r.status);
+    })
+  );
+  assert.deepEqual(statuses.sort(), [200, 200, 429, 429, 429, 429, 429, 429]);
+}
+
+// 22. A flood of addresses does not grow the in-memory throttle, and a busy address stays throttled
+{
+  const fresh = (await import("./src/index.js?flood")).default;
+  const env = { ...ISSUE_ENV, OPENIX_RATE_PER_IP_DAY: "1" };
+  const send = (ip) => fresh.fetch(issueRequest({}, ip), env);
+  assert.equal((await send("203.0.113.1")).status, 400);
+  for (let i = 0; i < 9000; i++) {
+    await send(`10.${i >> 16}.${(i >> 8) & 255}.${i & 255}`);
+    if (i % 1000 === 0) assert.equal((await send("203.0.113.1")).status, 429, `after ${i}`);
+  }
+  // The first flood address is long evicted, so it starts over: the memory is bounded.
+  assert.equal((await send("10.0.0.1")).status, 400);
+}
+
+// 23. A slow ACME server cannot stretch one issuance past its overall budget
+{
+  const realNow = Date.now;
+  const log = [];
+  const inner = acmeOk(log);
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  try {
+    await assert.rejects(
+      () =>
+        issueViaAcme(ISSUE_ENV, fixtures.expected_host, new Uint8Array([1]), async (url, init) => {
+          const res = await inner(url, init);
+          if (url.endsWith("/order")) skew = 81_000;
+          return res;
+        }),
+      /answered too slowly/
+    );
+  } finally {
+    Date.now = realNow;
+  }
+  assert.ok(!log.some((l) => l.endsWith("/fin")), "nothing is finalized after the budget is spent");
+}
+
+console.log("[OK] All 33 Cloudflare Worker relay crypto, CSR, body-cap, ACME timeout, finalize-retry, rate-limit and install-id tests passed!");

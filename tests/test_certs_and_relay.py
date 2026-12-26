@@ -611,6 +611,28 @@ def test_relay_issue_reports_acme_timeout_as_502() -> None:
     assert status == 502
 
 
+def test_relay_answers_before_home_assistant_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SlowRelay(_StubRelay):
+        async def issue(self, hostname: str, csr_der: bytes) -> dict[str, str]:
+            await asyncio.sleep(30)
+            raise AssertionError("the budget did not end this")
+
+    monkeypatch.setattr("server.ISSUE_BUDGET_S", 0.05)
+    id_key, host = _relay_identity()
+    body = _signed_issue(id_key, _csr(host, [x509.DNSName(host)]))
+    assert asyncio.run(asyncio.wait_for(_post_issue(SlowRelay(), json.dumps(body)), 5)) == 502
+
+
+@pytest.mark.parametrize("name", ["OPENIX_RATE_PER_INSTALL_DAY", "OPENIX_RATE_PER_IP_DAY"])
+def test_relay_refuses_to_start_with_a_negative_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    monkeypatch.setenv("OPENIX_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(name, "-1")
+    with pytest.raises(ValueError, match=name):
+        RelayState()
+
+
 def test_relay_rate_key_groups_ipv6_by_64_and_unwraps_ipv4_mapped() -> None:
     assert _rate_key("2001:db8:1:2::1") == _rate_key("2001:DB8:1:2:ffff:ffff:ffff:ffff")
     assert _rate_key("2001:db8:1:2::1") != _rate_key("2001:db8:1:3::1")
