@@ -7,7 +7,8 @@
  * - Each Home Assistant installation generates its own Ed25519 identity keypair
  *   and RSA-2048 TLS broker private key locally. Private keys NEVER touch this Worker.
  * - Subdomains are deterministically bound to the caller's Ed25519 public key:
- *     u-<sha256(raw_ed25519_pubkey)[:12]>.<OPENIX_BASE_DOMAIN>
+ *     u-<sha256(raw_ed25519_pubkey)[:n]>.<OPENIX_BASE_DOMAIN>
+ *   with n = OPENIX_INSTALL_ID_HEX_LEN (12..61, default 12)
  * - Every /v1/issue call verifies:
  *     1. Timestamp freshness (±300 s)
  *     2. Ed25519 signature over `openix-issue:{ts}:{sha256(csr_der)}`
@@ -23,14 +24,48 @@ const MAX_CLOCK_SKEW_S = 300;
 const MAX_CSR_BYTES = 16384;
 const MAX_BODY_BYTES = 32768; // same cap as the Python relay's client_max_size
 const ACME_FETCH_TIMEOUT_MS = 20000;
+const ACME_POLL_TIMEOUT_MS = 25000;
+// AWS documents 0.2 FinalizeOrder requests per second (limits page read 2026-12-22), so two orders
+// within seconds of each other can collide on a shared relay. Such a finalize is retried on the same
+// order at most twice, and only while the wait ends within FINALIZE_RETRY_WINDOW_MS of the first
+// answer: the last retry then starts with at least 9 s of the ACME_POLL_TIMEOUT_MS deadline left,
+// which has to cover both its own answer and signing.
+// Keep in step with relay/acme_client.py and custom_components/openix/acme.py.
+const FINALIZE_MAX_RETRIES = 2;
+const FINALIZE_RETRY_WINDOW_MS = 16000;
+const FINALIZE_RETRY_DEFAULT_S = 5;
 const AMAZON_ROOT_CA_1_SHA256 =
   "8ecde6884f3d87b1125ba31ac3fcb13d7016de7f57cc904fe1cb97c6ae98196e";
 const AMAZON_ROOT_CA_1_CROSS_SIGNED_SHA256 =
   "87dcd4dc74640a322cd205552506d1be64f12596258096544986b4850bc72706";
 
-// In-isolate sliding window fallback (pair with Cloudflare Rate Limiting Rules in dashboard)
-const ipBuckets = new Map();
-const installBuckets = new Map();
+// Hex digits of sha256(pubkey) in the hostname label. 12 hex (48 bits) is within reach of a GPU
+// vanity-key search for a second preimage on one victim's name, so new deployments should use
+// 32; the code default stays 12 because changing it re-keys every existing user's hostname
+// (forcing them to pair their purifiers again).
+const DEFAULT_INSTALL_ID_HEX_LEN = 12;
+const MIN_INSTALL_ID_HEX_LEN = 12;
+// "u-" + 61 hex is 63 characters, the DNS label limit.
+const MAX_INSTALL_ID_HEX_LEN = 61;
+// The client puts the hostname in its CSR Common Name, which X.509 caps at 64 characters.
+const MAX_HOSTNAME_FOR_CN = 64;
+const DAY_MS = 86400_000;
+// Default ceiling on certificates the whole relay requests from the operator's ACME account per
+// day. Per-install keys are free to generate, so only this bounds how much of the account's
+// issuance quota one bad day can burn. 500/day is 100x the per-install limit and covers ~15,000
+// installations renewing monthly; operators should keep it below their ACM account quota.
+const DEFAULT_RATE_GLOBAL_DAY = 500;
+// Every client address that cannot be parsed shares one bucket, so junk cannot mint new buckets.
+const UNPARSABLE_IP_KEY = "unparsable";
+
+// In-isolate sliding-window fallback, used when no OPENIX_RATE_DO binding is configured. Each
+// isolate has its own copy, so these limits are per isolate and approximate, not global (pair
+// them with Cloudflare Rate Limiting Rules in the dashboard, or bind the Durable Object).
+const memoryBuckets = { ip: new Map(), install: new Map(), global: new Map() };
+// UTC day of the last near-ceiling / ceiling-hit warning, so each is logged once per day per
+// isolate (best effort: every isolate keeps its own copy).
+const ceilingWarned = { near: -1, hit: -1 };
+const CEILING_WARN_FRACTION = 0.8;
 
 // ---------------------------------------------------------------------------
 // Encoding & Crypto Helpers
@@ -77,16 +112,17 @@ async function sha256Hex(bytes) {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function deriveHostname(rawPubKey, baseDomain) {
+export async function deriveHostname(rawPubKey, baseDomain, hexLen = DEFAULT_INSTALL_ID_HEX_LEN) {
   if (rawPubKey.length !== 32) {
     throw new Error("Ed25519 public key must be 32 raw bytes");
   }
+  if (!Number.isInteger(hexLen) || hexLen < MIN_INSTALL_ID_HEX_LEN || hexLen > MAX_INSTALL_ID_HEX_LEN) {
+    throw new Error(`install id length must be ${MIN_INSTALL_ID_HEX_LEN}..${MAX_INSTALL_ID_HEX_LEN}`);
+  }
   const digest = await sha256Hex(rawPubKey);
   const domain = String(baseDomain || "ox.15ch.uk").replace(/^\.+|\.+$/g, "").toLowerCase();
-  return {
-    installId: digest.slice(0, 12),
-    hostname: `u-${digest.slice(0, 12)}.${domain}`,
-  };
+  const installId = digest.slice(0, hexLen);
+  return { installId, hostname: `u-${installId}.${domain}` };
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +304,12 @@ export async function verifyCsrForHostname(csrDer, expectedHost) {
   }
 }
 
-export async function verifySignedIssueRequest(body, baseDomain, nowSec = Date.now() / 1000) {
+export async function verifySignedIssueRequest(
+  body,
+  baseDomain,
+  nowSec = Date.now() / 1000,
+  hexLen = DEFAULT_INSTALL_ID_HEX_LEN
+) {
   const pubB64 = String(body.public_key_b64 || "");
   const timestamp = Number(body.timestamp);
   const csrPem = String(body.csr_pem || "");
@@ -310,7 +351,7 @@ export async function verifySignedIssueRequest(body, baseDomain, nowSec = Date.n
   }
   if (!sigOk) throw new Error("Invalid Ed25519 request signature");
 
-  const { installId, hostname } = await deriveHostname(rawPub, baseDomain);
+  const { installId, hostname } = await deriveHostname(rawPub, baseDomain, hexLen);
   await verifyCsrForHostname(csrDer, hostname);
   return { installId, hostname, csrDer };
 }
@@ -445,6 +486,20 @@ function extractLeafValidity(fullchainPem) {
   }
 }
 
+function isRateLimited(resp) {
+  return (
+    resp.status === 429 ||
+    (resp.status >= 400 && resp.text.includes("urn:ietf:params:acme:error:rateLimited"))
+  );
+}
+
+/** Milliseconds to wait: Retry-After if it is 1 to 10 whole seconds, else the default, plus jitter. */
+function finalizeRetryDelayMs(headers) {
+  const value = (headers.get("Retry-After") || "").trim();
+  const seconds = /^([1-9]|10)$/.test(value) ? Number(value) : FINALIZE_RETRY_DEFAULT_S;
+  return seconds * 1000 + 500 + Math.random() * 1500;
+}
+
 export async function issueViaAcme(env, hostname, csrDer, rawFetch = fetch) {
   // A stalled ACME server must fail this request promptly with a clear error instead of
   // hanging until the platform kills the Worker (the caller's daily quota is already spent).
@@ -542,21 +597,37 @@ export async function issueViaAcme(env, hostname, csrDer, rawFetch = fetch) {
       `AWS ACM pre-validation for ${hostname} is pending — verify the parent domain CNAME is active.`
     );
   }
+  let deadline = Date.now() + ACME_POLL_TIMEOUT_MS;
   if (order.status === "ready") {
-    const fin = await acmePost(order.finalize, { csr: b64uEncode(csrDer) });
+    const finalizeUrl = order.finalize;
+    const finalizePayload = { csr: b64uEncode(csrDer) };
+    let fin = await acmePost(finalizeUrl, finalizePayload);
+    // Retries and polling share the one deadline, counted from the first answer.
+    const firstAnswer = Date.now();
+    deadline = firstAnswer + ACME_POLL_TIMEOUT_MS;
+    for (let retry = 0; retry < FINALIZE_MAX_RETRIES && isRateLimited(fin); retry++) {
+      const delay = finalizeRetryDelayMs(fin.headers);
+      if (Date.now() + delay > firstAnswer + FINALIZE_RETRY_WINDOW_MS) break;
+      await new Promise((r) => setTimeout(r, delay));
+      fin = await acmePost(finalizeUrl, finalizePayload);
+    }
     if (fin.status !== 200 && fin.status !== 201) {
       throw new Error(`ACME finalize failed (${fin.status}): ${fin.text.slice(0, 240)}`);
     }
     order = JSON.parse(fin.text);
   }
 
-  const deadline = Date.now() + 25000;
+  // The order is polled at least once: slow finalize retries can use up the deadline although AWS
+  // accepted the order, and only a poll can tell whether it has been signed by then. The deadline
+  // itself is not extended. Keep in step with relay/acme_client.py and custom_components/openix/acme.py.
+  let polled = false;
   while (order.status === "pending" || order.status === "processing" || order.status === "ready") {
-    if (Date.now() > deadline) throw new Error("Timed out waiting for AWS ACM to sign certificate");
+    if (polled && Date.now() > deadline) throw new Error("Timed out waiting for AWS ACM to sign certificate");
     await new Promise((r) => setTimeout(r, 1500));
     const poll = await acmePost(orderUrl, "");
     if (poll.status !== 200) throw new Error(`ACME poll failed (${poll.status})`);
     order = JSON.parse(poll.text);
+    polled = true;
   }
 
   if (order.status !== "valid" || !order.certificate) {
@@ -580,25 +651,262 @@ export async function issueViaAcme(env, hostname, csrDer, rawFetch = fetch) {
 }
 
 // ---------------------------------------------------------------------------
-// Sliding-window Rate Limiter & HTTP Router
+// Rate Limiting (in-isolate or Durable Object) & HTTP Router
 // ---------------------------------------------------------------------------
 
-function allowBucket(map, key, maxEvents, windowMs) {
-  const now = Date.now();
-  const cutoff = now - windowMs;
+class ConfigError extends Error {}
+
+/** Read a non-negative integer limit; a malformed value fails closed instead of meaning "no limit". */
+function envCount(env, name, fallback) {
+  const raw = env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new ConfigError(`${name} must be a non-negative integer (got ${JSON.stringify(text)})`);
+  }
+  return Number(text);
+}
+
+/**
+ * Read OPENIX_INSTALL_ID_HEX_LEN; anything but an integer in range fails closed, as does a
+ * length that with the base domain would not fit the client's CSR Common Name.
+ */
+function readInstallIdHexLen(env, baseDomain) {
+  const raw = env.OPENIX_INSTALL_ID_HEX_LEN;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return DEFAULT_INSTALL_ID_HEX_LEN;
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (!/^\d+$/.test(text) || n < MIN_INSTALL_ID_HEX_LEN || n > MAX_INSTALL_ID_HEX_LEN) {
+    throw new ConfigError(
+      `OPENIX_INSTALL_ID_HEX_LEN must be an integer from ${MIN_INSTALL_ID_HEX_LEN} to ${MAX_INSTALL_ID_HEX_LEN} (got ${JSON.stringify(text)})`
+    );
+  }
+  const length = "u-".length + n + 1 + baseDomain.length;
+  if (length > MAX_HOSTNAME_FOR_CN) {
+    throw new ConfigError(
+      `OPENIX_INSTALL_ID_HEX_LEN=${n} with OPENIX_BASE_DOMAIN=${JSON.stringify(baseDomain)} gives ${length}-character hostnames, but the CSR Common Name allows at most ${MAX_HOSTNAME_FOR_CN}; lower OPENIX_INSTALL_ID_HEX_LEN or use a shorter base domain`
+    );
+  }
+  return n;
+}
+
+function configErrorResp(err) {
+  console.error(`[openix-relay] configuration error: ${err.message}`);
+  return jsonResp({ error: "Relay is misconfigured" }, 500);
+}
+
+function readRateLimits(env) {
+  return {
+    perIp: envCount(env, "OPENIX_RATE_PER_IP_DAY", 25),
+    perInstall: envCount(env, "OPENIX_RATE_PER_INSTALL_DAY", 5),
+    // 0 pauses all issuance, the same meaning 0 has for the per-IP and per-install limits.
+    global: envCount(env, "OPENIX_RATE_GLOBAL_DAY", DEFAULT_RATE_GLOBAL_DAY),
+  };
+}
+
+function parseIpv4(text) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (!m) return null;
+  const octets = m.slice(1).map(Number);
+  return octets.every((o) => o <= 255) ? octets : null;
+}
+
+/** Parse an IPv6 address into 8 16-bit groups, or null. The zone id (%eth0) is ignored. */
+function parseIpv6(input) {
+  let text = input;
+  const zone = text.indexOf("%");
+  if (zone !== -1) text = text.slice(0, zone);
+  if (!text.includes(":")) return null;
+  const lastColon = text.lastIndexOf(":");
+  const lastPart = text.slice(lastColon + 1);
+  if (lastPart.includes(".")) {
+    const v4 = parseIpv4(lastPart);
+    if (!v4) return null;
+    text =
+      text.slice(0, lastColon + 1) +
+      ((v4[0] << 8) | v4[1]).toString(16) +
+      ":" +
+      ((v4[2] << 8) | v4[3]).toString(16);
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const split = (h) => (h === "" ? [] : h.split(":"));
+  const head = split(halves[0]);
+  const tail = halves.length === 2 ? split(halves[1]) : [];
+  if (![...head, ...tail].every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  let groups;
+  if (halves.length === 1) {
+    if (head.length !== 8) return null;
+    groups = head;
+  } else {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    groups = [...head, ...Array(missing).fill("0"), ...tail];
+  }
+  return groups.map((g) => parseInt(g, 16));
+}
+
+/**
+ * Bucket key for a client address. IPv6 subscribers are routinely given a whole /64 (2^64
+ * addresses), so keying on the full address would give one caller unlimited buckets; the /64
+ * is the smallest unit one subscriber reliably controls. IPv4-mapped IPv6 is the IPv4 client.
+ */
+export function rateKeyForIp(ip) {
+  const text = String(ip ?? "").trim().toLowerCase();
+  const v4 = parseIpv4(text);
+  if (v4) return v4.join(".");
+  const g = parseIpv6(text);
+  if (!g) return UNPARSABLE_IP_KEY;
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
+    return [g[6] >> 8, g[6] & 255, g[7] >> 8, g[7] & 255].join(".");
+  }
+  return `${g.slice(0, 4).map((x) => x.toString(16)).join(":")}::/64`;
+}
+
+function liveEvents(map, key, now) {
+  const cutoff = now - DAY_MS;
   if (map.size > 4000) {
     for (const [k, arr] of map) {
       if (!arr.length || arr[arr.length - 1] < cutoff) map.delete(k);
     }
   }
   const arr = (map.get(key) || []).filter((t) => t >= cutoff);
-  if (arr.length >= maxEvents) {
-    map.set(key, arr);
-    return false;
-  }
-  arr.push(now);
   map.set(key, arr);
-  return true;
+  return arr;
+}
+
+/** Sliding 24 h window per isolate (exact, but not shared between isolates). */
+function memoryCounters() {
+  return {
+    async count(scope, key) {
+      return liveEvents(memoryBuckets[scope], key, Date.now()).length;
+    },
+    async add(scope, key) {
+      const now = Date.now();
+      liveEvents(memoryBuckets[scope], key, now).push(now);
+    },
+  };
+}
+
+const RATE_SCOPES = ["ip", "install", "global"];
+
+/**
+ * Durable Object holding the shared daily counters: the Worker binds one instance
+ * (idFromName("global")) as OPENIX_RATE_DO, so the per-IP, per-install and global limits are
+ * exact across every isolate and location. It is a plain class (no "cloudflare:workers" import)
+ * so this file stays zero-dependency and loadable by node for the tests.
+ */
+export class OpenixRateCounter {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  /**
+   * POST { ipKey, installId, limits: { perIp, perInstall, global } } -> reserve one allowance in
+   * every scope, or refuse with the first scope (ip, install, global) at its limit and write
+   * nothing. Counters are fixed UTC days; no refunds (reserve before ACME, never refund).
+   */
+  async fetch(request) {
+    let ipKey;
+    let installId;
+    let limits;
+    try {
+      ({ ipKey, installId, limits } = await request.json());
+    } catch {
+      return jsonResp({ error: "Invalid reserve request" }, 400);
+    }
+    const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (
+      typeof ipKey !== "string" ||
+      typeof installId !== "string" ||
+      !limits ||
+      ![limits.perIp, limits.perInstall, limits.global].every(isCount)
+    ) {
+      return jsonResp({ error: "Invalid reserve request" }, 400);
+    }
+
+    // WHY this is atomic: from the first storage read below to the final put there is no await on
+    // anything but this.state.storage. A Durable Object's input gate holds back every other event
+    // (including concurrent reserve calls) while a storage operation is in flight, and its output
+    // gate holds the response until the writes are durable, so this read-check-increment cannot
+    // interleave with another one. Adding any other await (fetch, timers) inside this section
+    // would open the gate and break the guarantee.
+    const storage = this.state.storage;
+    const day = Math.floor(Date.now() / DAY_MS);
+    if ((await storage.get("day")) !== day) {
+      await storage.deleteAll();
+      await storage.put("day", day);
+    }
+    const keys = { ip: `ip:${ipKey}`, install: `install:${installId}`, global: "global" };
+    const caps = { ip: limits.perIp, install: limits.perInstall, global: limits.global };
+    const stored = await storage.get(RATE_SCOPES.map((scope) => keys[scope]));
+    const used = {};
+    for (const scope of RATE_SCOPES) {
+      const n = stored.get(keys[scope]);
+      used[scope] = Number.isSafeInteger(n) && n > 0 ? n : 0;
+    }
+    for (const scope of RATE_SCOPES) {
+      if (used[scope] >= caps[scope]) return jsonResp({ ok: false, scope });
+    }
+    await storage.put({
+      [keys.ip]: used.ip + 1,
+      [keys.install]: used.install + 1,
+      [keys.global]: used.global + 1,
+    });
+    return jsonResp({ ok: true, globalUsed: used.global + 1 });
+  }
+}
+
+/**
+ * Reserve one allowance in the OPENIX_RATE_DO counter. Throws on any transport error, non-OK
+ * status or malformed reply, so the caller can fail closed.
+ */
+async function reserveInDurableObject(namespace, ipKey, installId, limits) {
+  const stub = namespace.get(namespace.idFromName("global"));
+  const res = await stub.fetch("https://openix-rate-counter/reserve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ipKey, installId, limits }),
+  });
+  if (!res.ok) throw new Error(`rate counter returned HTTP ${res.status}`);
+  const result = await res.json();
+  if (result?.ok === true && Number.isSafeInteger(result.globalUsed)) return result;
+  if (result?.ok === false && RATE_SCOPES.includes(result.scope)) return result;
+  throw new Error(`rate counter returned a malformed reply: ${JSON.stringify(result)}`);
+}
+
+/** The generic global-ceiling refusal, warning the operator once per UTC day (per isolate). */
+function globalCeilingResp(limits, day) {
+  if (ceilingWarned.hit !== day) {
+    ceilingWarned.hit = day;
+    console.warn(
+      `[openix-relay] global daily issuance ceiling reached (${limits.global}); refusing new certificates until it frees up`
+    );
+  }
+  return jsonResp({ error: "Relay is busy; try again later" }, 429);
+}
+
+/** 16 hex characters that let the operator find a failure in the logs. */
+function randomRef() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Compare a caller-supplied secret without leaking where it first differs: both sides are
+ * hashed to equal-length digests, which are then compared without an early exit.
+ */
+async function secretsEqual(provided, expected) {
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(provided)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const x = new Uint8Array(a);
+  const y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
 }
 
 function jsonResp(obj, status = 200) {
@@ -660,17 +968,23 @@ export default {
     // Optional private access key gate (off by default for public relay)
     if (env.OPENIX_ACCESS_KEY) {
       const provided = request.headers.get("X-Openix-Key") || "";
-      if (provided !== env.OPENIX_ACCESS_KEY) {
+      if (!(await secretsEqual(provided, String(env.OPENIX_ACCESS_KEY)))) {
         return jsonResp({ error: "Unauthorized" }, 401);
       }
     }
 
     if (request.method === "POST" && url.pathname === "/v1/hostname") {
+      let hexLen;
+      try {
+        hexLen = readInstallIdHexLen(env, baseDomain);
+      } catch (err) {
+        return configErrorResp(err);
+      }
       let body;
       try {
         body = await readJsonBody(request);
         const rawPub = b64uDecode(body.public_key_b64);
-        const { hostname } = await deriveHostname(rawPub, baseDomain);
+        const { hostname } = await deriveHostname(rawPub, baseDomain, hexLen);
         return jsonResp({ hostname, base_domain: baseDomain });
       } catch (err) {
         if (err instanceof PayloadTooLarge) return jsonResp({ error: err.message }, 413);
@@ -683,31 +997,91 @@ export default {
         return jsonResp({ error: "Relay ACME backend not configured" }, 503);
       }
 
-      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-      const ipMax = Number(env.OPENIX_RATE_PER_IP_DAY || 25);
-      const installMax = Number(env.OPENIX_RATE_PER_INSTALL_DAY || 5);
-      if (!allowBucket(ipBuckets, ip, ipMax, 86400_000)) {
+      let limits;
+      let hexLen;
+      try {
+        limits = readRateLimits(env);
+        hexLen = readInstallIdHexLen(env, baseDomain);
+      } catch (err) {
+        return configErrorResp(err);
+      }
+      const memory = memoryCounters();
+
+      // Pre-verification throttle: in-isolate memory only. It exists to shed junk cheaply and
+      // bounds the signature/CSR work per caller; it never touches the Durable Object, so
+      // unauthenticated requests cannot load the shared counter or hammer one hot key.
+      // CF-Connecting-IP is set by Cloudflare's edge and cannot be supplied by the caller.
+      const ipKey = rateKeyForIp(request.headers.get("CF-Connecting-IP") || "");
+      if ((await memory.count("ip", ipKey)) >= limits.perIp) {
         return jsonResp({ error: "Rate limit exceeded for IP" }, 429);
       }
+      await memory.add("ip", ipKey);
 
       let verified;
       try {
         const body = await readJsonBody(request);
-        verified = await verifySignedIssueRequest(body, baseDomain);
+        verified = await verifySignedIssueRequest(body, baseDomain, Date.now() / 1000, hexLen);
       } catch (err) {
         return jsonResp({ error: err.message }, err instanceof PayloadTooLarge ? 413 : 400);
       }
 
-      if (!allowBucket(installBuckets, verified.installId, installMax, 86400_000)) {
-        return jsonResp({ error: "Daily issuance limit reached for this installation" }, 429);
+      // Only verified requests touch the shared counters, so a forged request cannot burn
+      // another installation's allowance. A refused request reserves nothing; otherwise every
+      // allowance is reserved BEFORE ACME is called and never refunded, so neither concurrent
+      // requests nor a failing upstream can push issuance past the caps (an upstream outage
+      // costs each installation at most its per-install daily count).
+      const day = Math.floor(Date.now() / DAY_MS);
+      let globalUsedAfter;
+      if (env.OPENIX_RATE_DO) {
+        // Exact and shared: one atomic reserve in the Durable Object. The in-memory per-IP
+        // gate above stays a cheap pre-filter; the object holds the authoritative daily count.
+        // Any failure fails closed: falling back to per-isolate memory would silently remove
+        // the hard global ceiling.
+        let result;
+        try {
+          result = await reserveInDurableObject(env.OPENIX_RATE_DO, ipKey, verified.installId, limits);
+        } catch (err) {
+          console.error(`[openix-relay] rate counter Durable Object unavailable, refusing issuance: ${err?.message ?? err}`);
+          return jsonResp({ error: "Relay is busy; try again later" }, 503);
+        }
+        if (!result.ok) {
+          if (result.scope === "ip") return jsonResp({ error: "Rate limit exceeded for IP" }, 429);
+          if (result.scope === "install") {
+            return jsonResp({ error: "Daily issuance limit reached for this installation" }, 429);
+          }
+          return globalCeilingResp(limits, day);
+        }
+        globalUsedAfter = result.globalUsed;
+      } else {
+        // Approximate: per-isolate memory counters (the per-IP count was already taken above).
+        if ((await memory.count("install", verified.installId)) >= limits.perInstall) {
+          return jsonResp({ error: "Daily issuance limit reached for this installation" }, 429);
+        }
+        const globalUsed = await memory.count("global", "all");
+        if (globalUsed >= limits.global) return globalCeilingResp(limits, day);
+        await memory.add("install", verified.installId);
+        await memory.add("global", "all");
+        globalUsedAfter = globalUsed + 1;
+      }
+      if (globalUsedAfter >= limits.global * CEILING_WARN_FRACTION && ceilingWarned.near !== day) {
+        ceilingWarned.near = day;
+        console.warn(
+          `[openix-relay] global daily issuance at ${globalUsedAfter}/${limits.global} (80% or more of OPENIX_RATE_GLOBAL_DAY)`
+        );
       }
 
+      let issued;
       try {
-        const issued = await issueViaAcme(env, verified.hostname, verified.csrDer);
-        return jsonResp(issued, 200);
+        issued = await issueViaAcme(env, verified.hostname, verified.csrDer);
       } catch (err) {
-        return jsonResp({ error: err.message }, 502);
+        // Upstream ACME errors carry account and order detail that is the operator's business,
+        // not an anonymous caller's: the caller gets a generic message with a short reference,
+        // and the full detail is logged under that reference (wrangler tail).
+        const ref = randomRef();
+        console.error(`[openix-relay] issuance failed for ${verified.hostname} (ref ${ref}): ${err?.message ?? err}`);
+        return jsonResp({ error: `Certificate issuance failed upstream; try again later (ref ${ref})`, ref }, 502);
       }
+      return jsonResp(issued, 200);
     }
 
     return jsonResp({ error: "Not found" }, 404);
