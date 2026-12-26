@@ -21,12 +21,15 @@ for mod_name in (
     "homeassistant.helpers.aiohttp_client",
     "homeassistant.helpers.dispatcher",
     "homeassistant.helpers.storage",
+    "homeassistant.util",
+    "homeassistant.util.hass_dict",
 ):
     if mod_name not in sys.modules:
         m = types.ModuleType(mod_name)
         m.async_get_clientsession = lambda _h: None
         m.async_dispatcher_send = lambda *_a, **_kw: None
         m.Store = object
+        m.HassKey = str
         m.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
         sys.modules[mod_name] = m
 

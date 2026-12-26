@@ -29,6 +29,7 @@ TO_REDACT = {
     "broker_host",
     "hostname",
     "relay_url",
+    # Not written by Openix; entries made by the fork this code came from may still hold one
     "relay_access_key",
     "acme_directory",
     "mac_hint",

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import hashlib
 import json
 import logging
 import re
@@ -60,6 +61,15 @@ AUTH_LIMITS = ListenerLimits(
 def new_window_key() -> str:
     """A fresh one-time key for a pairing window."""
     return "".join(secrets.choice(_WINDOW_KEY_ALPHABET) for _ in range(WINDOW_KEY_LEN))
+
+
+def window_key_check(key: str | None) -> str:
+    """What a served helper compares its key with, or "" for a window without a key.
+
+    It lets the helper notice that a command is from an earlier window before it touches the
+    purifier. Public on purpose: a hash of 95 random bits does not give the key away.
+    """
+    return hashlib.sha256(key.encode()).hexdigest() if key else ""
 
 
 class Refusal(NamedTuple):

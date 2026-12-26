@@ -21,7 +21,7 @@ from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
-from .auth_server import WINDOW_KEY_LEN
+from .auth_server import WINDOW_KEY_LEN, window_key_check
 from .const import (
     PAIR_PAGE_PATH,
     PAIR_PS1_PATH,
@@ -87,7 +87,7 @@ class HelperDigests(NamedTuple):
 
 
 def helper_digests(
-    *, broker_host: str, auth_url: str, mqtt_port: int, key_required: bool
+    *, broker_host: str, auth_url: str, mqtt_port: int, key_check: str
 ) -> HelperDigests:
     """What the one-liners must find in the file they downloaded before they run it.
 
@@ -96,6 +96,9 @@ def helper_digests(
     the download tools refuse). With the hash in the command, whoever can alter the download
     can no longer alter what runs. Somebody who can alter the page that shows the command
     still can; that is the same as before.
+
+    `key_check` (`window_key_check`) differs for every window, so a command copied from an
+    earlier one no longer matches either.
     """
     return HelperDigests(
         py=_sha384(
@@ -103,7 +106,7 @@ def helper_digests(
                 broker_host=broker_host,
                 auth_url=auth_url,
                 mqtt_port=mqtt_port,
-                key_required=key_required,
+                key_check=key_check,
             )
         ),
         ps1=_sha384(
@@ -111,7 +114,7 @@ def helper_digests(
                 broker_host=broker_host,
                 auth_url=auth_url,
                 mqtt_port=mqtt_port,
-                key_required=key_required,
+                key_check=key_check,
             )
         ),
     )
@@ -244,7 +247,7 @@ def render_pair_script(
     auth_url: str,
     mqtt_port: int,
     status_url: str = "",
-    key_required: bool = False,
+    key_check: str = "",
 ) -> str:
     """Generate a zero-dependency Python 3 SoftAP provisioning script pre-filled for this HA."""
     return f'''#!/usr/bin/env python3
@@ -261,6 +264,7 @@ Steps:
 
 import argparse
 import getpass
+import hashlib
 import os
 import platform
 import re
@@ -279,7 +283,7 @@ DEFAULT_BROKER_HOST = {broker_host!r}
 DEFAULT_AUTH_URL = {auth_url!r}
 DEFAULT_MQTT_PORT = {int(mqtt_port)}
 DEFAULT_STATUS_URL = {status_url!r}
-KEY_REQUIRED = {key_required!r}
+KEY_CHECK = {key_check!r}  # SHA-256 of the key of the open pairing window; empty: no key needed
 WINDOW_KEY_LEN = {int(WINDOW_KEY_LEN)}
 DEFAULT_CA_URL = "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem"
 HOTSPOT_WAIT_S = 300
@@ -820,11 +824,15 @@ def finish_pairing(args, baseline, mac, seen):
 def run(args):
     print("\\n=== Openix Guided Purifier Pairer ===")
     key = args.window_key
-    if (KEY_REQUIRED and not key) or (
+    if (KEY_CHECK and not key) or (
         key and (len(key) != WINDOW_KEY_LEN or not re.fullmatch("[A-Za-z0-9]+", key))
     ):
         print("[ERROR] The key of this pairing window is missing or incomplete.")
         print("        Copy the whole command from the pairing screen in Home Assistant again and run that.\\n")
+        return 2
+    if KEY_CHECK and hashlib.sha256(key.encode("ascii")).hexdigest() != KEY_CHECK:
+        print("[ERROR] This command is from an earlier pairing window. Nothing was changed.")
+        print("        Copy the command from the pairing screen that is open in Home Assistant now and run that.\\n")
         return 2
     auth_url = args.auth_url + "/" + key if key else args.auth_url
     print(f"Target Home Assistant broker: {{args.broker_host}}:{{args.mqtt_port}}")
@@ -1017,7 +1025,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$KeyRequired = @@KEY_REQUIRED@@
+$KeyCheck = '@@KEY_CHECK@@'  # SHA-256 of the key of the open pairing window; empty: no key needed
 $WindowKeyLen = @@WINDOW_KEY_LEN@@
 $DefaultCaUrl = "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem"
 $Magic = [System.Text.Encoding]::ASCII.GetBytes("GEN2")
@@ -1216,7 +1224,7 @@ function Get-PairStatus([string]$url) {
     try {
         $curl = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\curl.exe' } else { '' }
         if ($curl -and (Test-Path -LiteralPath $curl)) {
-            $raw = & $curl -k -s -f --max-time 4 --max-filesize 65536 $url 2>$null
+            $raw = & $curl -k -s -f -L --max-redirs 3 --max-time 4 --max-filesize 65536 $url 2>$null
             $failed = $LASTEXITCODE -ne 0
             $global:LASTEXITCODE = 0  # or a failed request would end up as this helper's exit status
             if ($failed) { return $null }
@@ -1378,11 +1386,19 @@ function Finish-Pairing([int]$baseline, [string]$mac, [string[]]$seen) {
 }
 
 Write-Host "`n=== Openix Guided Purifier Pairer (Windows) ===" -ForegroundColor Cyan
-if (($KeyRequired -and -not $WindowKey) -or
+if (($KeyCheck -and -not $WindowKey) -or
     ($WindowKey -and ($WindowKey.Length -ne $WindowKeyLen -or $WindowKey -notmatch '\A[A-Za-z0-9]+\z'))) {
     Write-Host "[ERROR] The key of this pairing window is missing or incomplete."
     Write-Host "        Copy the whole command from the pairing screen in Home Assistant again and run that.`n"
     exit 2
+}
+if ($KeyCheck) {
+    $keyHash = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::ASCII.GetBytes($WindowKey))
+    if ((([System.BitConverter]::ToString($keyHash)) -replace '-', '') -ne $KeyCheck) {
+        Write-Host "[ERROR] This command is from an earlier pairing window. Nothing was changed."
+        Write-Host "        Copy the command from the pairing screen that is open in Home Assistant now and run that.`n"
+        exit 2
+    }
 }
 $keyedAuthUrl = $AuthUrl
 if ($WindowKey) { $keyedAuthUrl = "$AuthUrl/$WindowKey" }
@@ -1605,7 +1621,7 @@ def render_pair_ps1(
     auth_url: str,
     mqtt_port: int,
     status_url: str = "",
-    key_required: bool = False,
+    key_check: str = "",
 ) -> str:
     """Generate a zero-install Windows PowerShell SoftAP pairer using built-in .NET AES & TCP."""
     return (
@@ -1613,7 +1629,7 @@ def render_pair_ps1(
         .replace("@@AUTH_URL@@", _ps_single_quoted(auth_url))
         .replace("@@STATUS_URL@@", _ps_single_quoted(status_url))
         .replace("@@MQTT_PORT@@", str(int(mqtt_port)))
-        .replace("@@KEY_REQUIRED@@", "$true" if key_required else "$false")
+        .replace("@@KEY_CHECK@@", key_check)
         .replace("@@WINDOW_KEY_LEN@@", str(int(WINDOW_KEY_LEN)))
     )
 
@@ -1652,7 +1668,7 @@ class OpenixPairPs1View(HomeAssistantView):
             auth_url=hub.auth_url,
             mqtt_port=hub.mqtt_port,
             status_url=_status_url_for(request),
-            key_required=hub.window_key is not None,
+            key_check=window_key_check(hub.window_key),
         )
         return web.Response(
             text=script,
@@ -1688,7 +1704,7 @@ class OpenixPairScriptView(HomeAssistantView):
             auth_url=hub.auth_url,
             mqtt_port=hub.mqtt_port,
             status_url=_status_url_for(request),
-            key_required=hub.window_key is not None,
+            key_check=window_key_check(hub.window_key),
         )
         return web.Response(
             text=script,
@@ -1772,13 +1788,14 @@ class OpenixPairPageView(HomeAssistantView):
             )
         ha_base = f"{request.scheme}://{request.host}"
         # Whether a key is needed is no secret; the key itself is never sent from here
-        key_required = bool(hub.get_pairing_snapshot().get("window_key_required"))
+        key_check = window_key_check(hub.window_key)
+        key_required = bool(key_check)
         digests = (
             helper_digests(
                 broker_host=hub.cert_store.broker_host,
                 auth_url=hub.auth_url,
                 mqtt_port=hub.mqtt_port,
-                key_required=key_required,
+                key_check=key_check,
             )
             if hub.cert_store.broker_host
             else None

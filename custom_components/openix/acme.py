@@ -92,34 +92,10 @@ def build_rsa_csr(server_key: rsa.RSAPrivateKey, hostname: str) -> x509.Certific
     )
 
 
-# The relay operator picks how many hex digits of sha256(pubkey) go into the hostname label
-# (OPENIX_INSTALL_ID_HEX_LEN, 12..61; 12 by default). The client
-# accepts any length in that range and still requires the label to be a prefix of its own digest.
-RELAY_INSTALL_ID_HEX_LEN_MIN = 12
-RELAY_INSTALL_ID_HEX_LEN_MAX = 61  # "u-" + 61 hex = 63, the DNS label limit
-_RELAY_LABEL_RE = re.compile(r"u-([0-9a-f]+)")
-_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-# The relay hostname becomes the CSR Common Name, which X.509 caps at 64 characters
-# (RFC 5280 ub-common-name); a longer DNS name is valid but cannot be put into a CSR.
-CERT_COMMON_NAME_MAX_LEN = 64
-# A private relay (Worker OPENIX_ACCESS_KEY) answers 401 to every request without this header.
-RELAY_ACCESS_KEY_HEADER = "X-Openix-Key"
-_RELAY_UNAUTHORIZED_MESSAGE = (
-    "Certificate relay refused the request (HTTP 401): it requires an access key, "
-    "or the configured access key is wrong."
-)
-
-
-def derive_relay_hostname(raw_pubkey: bytes, base_domain: str, hex_len: int = 12) -> str:
-    """Derive deterministic u-<hex_len hex>.<base_domain> from raw 32-byte Ed25519 pubkey."""
-    install_id = hashlib.sha256(raw_pubkey).hexdigest()[:hex_len]
+def derive_relay_hostname(raw_pubkey: bytes, base_domain: str) -> str:
+    """Derive deterministic u-<12-hex>.<base_domain> from raw 32-byte Ed25519 pubkey."""
+    install_id = hashlib.sha256(raw_pubkey).hexdigest()[:12]
     return f"u-{install_id}.{base_domain.strip('.').lower()}"
-
-
-def _is_dns_hostname(host: str) -> bool:
-    """A multi-label LDH hostname (no wildcards, paths, spaces or empty labels)."""
-    labels = host.split(".")
-    return len(host) <= 253 and len(labels) >= 2 and all(_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels)
 
 
 def validate_c545_chain(
@@ -254,13 +230,10 @@ async def request_relay_certificate(
     server_key: rsa.RSAPrivateKey,
     *,
     timeout_s: float = 95.0,
-    access_key: str = "",
 ) -> IssuedCertResult:
     """Obtain an Amazon Root CA 1 certificate from an Openix stateless relay.
 
     The server RSA private key stays strictly local; only the signed CSR is sent.
-    `access_key` (optional) goes only into the X-Openix-Key header of every relay request,
-    never into a URL, log line or error message.
     """
     base = relay_url.rstrip("/")
     raw_pub = identity_key.public_key().public_bytes(
@@ -269,19 +242,15 @@ async def request_relay_certificate(
     )
     pub_b64 = b64u(raw_pub)
     timeout = aiohttp.ClientTimeout(total=timeout_s)
-    headers = {RELAY_ACCESS_KEY_HEADER: access_key} if access_key else None
 
     # Step 1: Ask relay for base_domain / assigned deterministic hostname
     try:
         async with session.post(
             f"{base}/v1/hostname",
             json={"public_key_b64": pub_b64},
-            headers=headers,
             timeout=aiohttp.ClientTimeout(total=20.0),
         ) as resp:
             raw = await resp.text()
-            if resp.status == 401:
-                raise CertProvisionError(_RELAY_UNAUTHORIZED_MESSAGE, error_code="relay_unauthorized")
             if resp.status != 200:
                 raise CertProvisionError(
                     f"Certificate relay returned HTTP {resp.status}: {raw[:300]}",
@@ -304,25 +273,8 @@ async def request_relay_certificate(
         )
     hostname = str(info["hostname"]).strip().lower()
     base_domain = str(info.get("base_domain", "")).strip().lower()
-    if not _is_dns_hostname(hostname):
-        raise CertProvisionError(
-            f"Certificate relay at {base} returned an invalid hostname '{hostname[:100]}'",
-            error_code="relay_error",
-        )
-    if len(hostname) > CERT_COMMON_NAME_MAX_LEN:
-        raise CertProvisionError(
-            f"Certificate relay at {base} returned a hostname of {len(hostname)} characters, which is too "
-            f"long for a certificate name (at most {CERT_COMMON_NAME_MAX_LEN})",
-            error_code="relay_error",
-        )
     if base_domain:
-        # The label length tells us which prefix of our digest the relay used; a label outside
-        # the allowed range is compared at the default length and so can never match.
-        label = _RELAY_LABEL_RE.fullmatch(hostname.split(".", 1)[0])
-        hex_len = len(label.group(1)) if label else RELAY_INSTALL_ID_HEX_LEN_MIN
-        if not RELAY_INSTALL_ID_HEX_LEN_MIN <= hex_len <= RELAY_INSTALL_ID_HEX_LEN_MAX:
-            hex_len = RELAY_INSTALL_ID_HEX_LEN_MIN
-        expected = derive_relay_hostname(raw_pub, base_domain, hex_len)
+        expected = derive_relay_hostname(raw_pub, base_domain)
         if hostname != expected:
             raise CertProvisionError(
                 f"Relay returned unexpected hostname '{hostname}' (expected '{expected}')",
@@ -347,12 +299,9 @@ async def request_relay_certificate(
                 "csr_pem": csr_pem,
                 "signature_b64": sig_b64,
             },
-            headers=headers,
             timeout=timeout,
         ) as resp:
             raw = await resp.text()
-            if resp.status == 401:
-                raise CertProvisionError(_RELAY_UNAUTHORIZED_MESSAGE, error_code="relay_unauthorized")
             if resp.status == 429:
                 raise CertProvisionError(
                     "Certificate relay rate limit reached. Try again later.",

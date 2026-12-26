@@ -34,10 +34,10 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
-from homeassistant.helpers.storage import Store
 
 from .acme import CertProvisionError
-from .certs import OpenixCertStore, STORAGE_KEY, STORAGE_VERSION
+from .auth_server import window_key_check
+from .certs import OpenixCertStore
 from .const import (
     CERT_MODE_AWS_ACME,
     CERT_MODE_MANUAL,
@@ -51,7 +51,6 @@ from .const import (
     CONF_MANUAL_CERT_PEM,
     CONF_MANUAL_KEY_PEM,
     CONF_MQTT_PORT,
-    CONF_RELAY_ACCESS_KEY,
     CONF_RELAY_URL,
     DEFAULT_AUTH_PORT,
     DEFAULT_MQTT_PORT,
@@ -67,6 +66,7 @@ from .hub import (
     detect_local_ipv4,
     pick_free_port,
     purifier_device_entry,
+    shared_cert_store,
 )
 from .provisioning import helper_digests, pair_commands
 
@@ -145,7 +145,6 @@ def _format_cert_error(err: CertProvisionError) -> tuple[str, str]:
         "relay_unreachable",
         "relay_error",
         "relay_rate_limited",
-        "relay_unauthorized",
         "acme_unreachable",
         "acme_auth_failed",
         "acme_domain_pending",
@@ -177,44 +176,23 @@ async def _get_cert_store(hass: HomeAssistant, entry: ConfigEntry | None = None)
     hub = _entry_hub(entry)
     if hub is not None:
         return hub.cert_store
-    # atomic_writes as in hub.py: fsync before the rename, the file holds the broker key
-    store = OpenixCertStore(
-        Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
-    )
+    store = shared_cert_store(hass)
     await store.async_load()
     return store
 
 
-def _relay_access_key_field() -> TextSelector:
-    """Password-type field: the key of a private relay is a secret and is never shown back."""
-    return TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
-
-
-def _with_relay_access_key(data: dict[str, Any], access_key: str) -> dict[str, Any]:
-    """Entry data carrying the relay access key only when there is one (empty = no key)."""
-    data = {key: value for key, value in data.items() if key != CONF_RELAY_ACCESS_KEY}
-    if access_key:
-        data[CONF_RELAY_ACCESS_KEY] = access_key
-    return data
-
-
 async def _switch_to_relay(
-    hass: HomeAssistant, entry: ConfigEntry, relay_url: str, access_key: str = ""
+    hass: HomeAssistant, entry: ConfigEntry, relay_url: str
 ) -> tuple[str, dict[str, Any]]:
     """Provision via the relay; return the (title, data) the entry gets."""
     store = await _get_cert_store(hass, entry)
-    res = await store.async_provision_relay(
-        async_get_clientsession(hass), relay_url, relay_access_key=access_key
-    )
-    return f"Openix ({res.hostname})", _with_relay_access_key(
-        {
-            **entry.data,
-            CONF_CERT_MODE: CERT_MODE_RELAY,
-            CONF_BROKER_HOST: res.hostname,
-            CONF_RELAY_URL: relay_url,
-        },
-        access_key,
-    )
+    res = await store.async_provision_relay(async_get_clientsession(hass), relay_url)
+    return f"Openix ({res.hostname})", {
+        **entry.data,
+        CONF_CERT_MODE: CERT_MODE_RELAY,
+        CONF_BROKER_HOST: res.hostname,
+        CONF_RELAY_URL: relay_url,
+    }
 
 
 async def _switch_to_aws_acme(
@@ -300,7 +278,6 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
         self._mqtt_port: int = pick_free_port(DEFAULT_MQTT_PORT)
         self._auth_port: int = DEFAULT_AUTH_PORT
         self._relay_url: str = DEFAULT_RELAY_URL
-        self._relay_access_key: str = ""
         self._acme_directory: str = ""
         self._last_error_detail: str = ""
 
@@ -335,7 +312,6 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             self._relay_url = str(user_input.get(CONF_RELAY_URL, DEFAULT_RELAY_URL)).strip().rstrip("/")
-            self._relay_access_key = str(user_input.get(CONF_RELAY_ACCESS_KEY, "")).strip()
             self._mqtt_port = int(user_input.get(CONF_MQTT_PORT, DEFAULT_MQTT_PORT))
             self._auth_port = int(user_input.get(CONF_AUTH_PORT, DEFAULT_AUTH_PORT))
             port_err, port_detail = _validate_ports(self._mqtt_port, self._auth_port)
@@ -346,9 +322,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
                 try:
                     store = await _get_cert_store(self.hass)
                     session = async_get_clientsession(self.hass)
-                    result = await store.async_provision_relay(
-                        session, self._relay_url, relay_access_key=self._relay_access_key
-                    )
+                    result = await store.async_provision_relay(session, self._relay_url)
                     self._broker_host = result.hostname
                     return await self.async_step_dns_check()
                 except CertProvisionError as err:
@@ -365,7 +339,6 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_RELAY_URL, default=self._relay_url): str,
-                    vol.Optional(CONF_RELAY_ACCESS_KEY, default=""): _relay_access_key_field(),
                     vol.Required(CONF_MQTT_PORT, default=self._mqtt_port): vol.All(
                         vol.Coerce(int), vol.Range(min=1, max=65535)
                     ),
@@ -529,15 +502,12 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             if dns.matches_ha or skip_dns:
                 return self.async_create_entry(
                     title=f"Openix ({self._broker_host})",
-                    data=_with_relay_access_key(
-                        {
-                            CONF_CERT_MODE: self._cert_mode,
-                            CONF_BROKER_HOST: self._broker_host,
-                            CONF_RELAY_URL: self._relay_url,
-                            CONF_ACME_DIRECTORY: self._acme_directory,
-                        },
-                        self._relay_access_key if self._cert_mode == CERT_MODE_RELAY else "",
-                    ),
+                    data={
+                        CONF_CERT_MODE: self._cert_mode,
+                        CONF_BROKER_HOST: self._broker_host,
+                        CONF_RELAY_URL: self._relay_url,
+                        CONF_ACME_DIRECTORY: self._acme_directory,
+                    },
                     options={
                         CONF_MQTT_PORT: self._mqtt_port,
                         CONF_AUTH_PORT: self._auth_port,
@@ -647,10 +617,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
             changed = self.hass.config_entries.async_update_entry(entry, title=title, data=data)
         hub = _entry_hub(entry)
         if not changed and hub is not None:
-            await hub.mqtt_server.async_reload_tls()
-            # As after a renewal: an open pairing window must not keep the replaced certificate
-            if hub.auth_server.is_running:
-                await hub.auth_server.async_reload_tls()
+            await hub.async_serve_stored_certificate()
         return self.async_abort(reason="reconfigure_successful")
 
     async def async_step_reconfigure_relay(
@@ -663,10 +630,8 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             relay_url = str(user_input[CONF_RELAY_URL]).strip().rstrip("/")
-            # Empty clears the key: the stored secret is never pre-filled into this form.
-            access_key = str(user_input.get(CONF_RELAY_ACCESS_KEY, "")).strip()
             try:
-                title, data = await _switch_to_relay(self.hass, entry, relay_url, access_key)
+                title, data = await _switch_to_relay(self.hass, entry, relay_url)
                 return await self._reconfigure_apply(entry, title, data)
             except CertProvisionError as err:
                 err_key, detail = _format_cert_error(err)
@@ -683,8 +648,7 @@ class OpenixConfigFlow(ConfigFlow, domain=DOMAIN):
                     vol.Required(
                         CONF_RELAY_URL,
                         default=str(entry.data.get(CONF_RELAY_URL, DEFAULT_RELAY_URL)),
-                    ): str,
-                    vol.Optional(CONF_RELAY_ACCESS_KEY, default=""): _relay_access_key_field(),
+                    ): str
                 }
             ),
             errors=errors,
@@ -853,7 +817,7 @@ class OpenixOptionsFlow(OptionsFlow):
                 broker_host=hub.cert_store.broker_host,
                 auth_url=hub.auth_url,
                 mqtt_port=hub.mqtt_port,
-                key_required=key is not None,
+                key_check=window_key_check(key),
             )
             if hub is not None and hub.cert_store.broker_host
             else None

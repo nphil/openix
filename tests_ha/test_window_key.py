@@ -14,6 +14,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from openix_harness import DEVICE_ID, MAC, FakePurifier, wait_for
 from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
 
+from custom_components.openix.auth_server import window_key_check
 from custom_components.openix.const import DOMAIN
 from custom_components.openix.hub import OpenixHub
 
@@ -118,8 +119,8 @@ async def test_nothing_that_needs_no_login_and_no_log_contains_the_key(
         assert key not in text, path
         if path == "/openix/pair/status":
             assert "[key]" in text and "cert_issued" in text
-    assert "KEY_REQUIRED = True" in await (await client.get("/openix/pair.py")).text()
-    assert "$KeyRequired = $true" in await (await client.get("/openix/pair.ps1")).text()
+    assert f"KEY_CHECK = {window_key_check(key)!r}" in await (await client.get("/openix/pair.py")).text()
+    assert f"$KeyCheck = '{window_key_check(key)}'" in await (await client.get("/openix/pair.ps1")).text()
 
     assert key not in hub.auth_url
     assert key not in json.dumps(hub.get_pairing_snapshot())
@@ -146,7 +147,7 @@ async def test_the_open_listener_gives_nothing_to_a_device_without_the_key_or_wi
     for asked_with in (None, wrong):
         status, body = await purifier.auth_request(hub.auth_port, cert_path, key=asked_with)
         assert (status, body) == (404, {"error": "not found"})
-    assert not hub._ledger.was_issued(MAC)
+    assert not hub._ledger.may_enroll(MAC)
 
     # Anything on the network can send such a request with any MAC it likes: the page that
     # needs no login must not show part of it as if it were a purifier's
@@ -222,7 +223,7 @@ async def test_a_window_without_a_key_is_replaced_by_one_that_needs_it(hass: Hom
     assert hub.window_key
     assert await _status(hub, f"/auth/{hub.window_key}", f"auth/{MAC}/{token}") == 200  # answered F100:
     assert MAC not in hub.auth_server._tokens  # what was asked for before the key counts no more
-    assert not hub._ledger.was_issued(MAC)
+    assert not hub._ledger.may_enroll(MAC)
     await hub.async_stop_pairing()
 
 

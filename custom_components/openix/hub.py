@@ -22,6 +22,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
+from homeassistant.util.hass_dict import HassKey
 
 from .auth_server import WINDOW_KEY_LEN, OpenixAuthServer, Refusal, new_window_key
 from .certs import (
@@ -71,6 +72,8 @@ from .protocol import PurifierState
 
 _LOGGER = logging.getLogger(__name__)
 
+_CERT_STORE: HassKey[OpenixCertStore] = HassKey(f"{DOMAIN}_cert_store")
+
 # `OpenixCommandError.reason` -> key in the `exceptions` section of strings.json
 _COMMAND_ERROR_KEYS = {
     "offline": "device_offline",
@@ -102,6 +105,22 @@ _ID_MAC_RE = re.compile(r"([0-9A-Fa-f]{12})_")
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def shared_cert_store(hass: HomeAssistant) -> OpenixCertStore:
+    """The one certificate store of this Home Assistant, for the hub and the setup flows.
+
+    Shared so that renewals and the flows never order or save at the same time, and so that a
+    key whose order may already be finished at the CA survives a setup that is tried again.
+    """
+    store = hass.data.get(_CERT_STORE)
+    if store is None:
+        # atomic_writes: fsync before the rename, so a power cut cannot lose a new broker key
+        # whose certificate the purifiers already trust (helpers/storage.py, util/file.py)
+        store = hass.data[_CERT_STORE] = OpenixCertStore(
+            Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
+        )
+    return store
 
 
 def _normalize_mac(value: str) -> str:
@@ -351,11 +370,7 @@ class OpenixHub:
         self.mqtt_port = mqtt_port
         self.auth_port = auth_port
 
-        # atomic_writes: fsync before the rename, so a power cut cannot lose a new broker key
-        # whose certificate the purifiers already trust (helpers/storage.py, util/file.py)
-        self.cert_store = OpenixCertStore(
-            Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
-        )
+        self.cert_store = shared_cert_store(hass)
         self._state_store: Store[dict[str, Any]] = Store(
             hass, STATE_STORAGE_VERSION, STATE_STORAGE_KEY
         )
@@ -396,7 +411,8 @@ class OpenixHub:
         self._grace_timers: dict[str, asyncio.TimerHandle] = {}
         self._saved_sigs: dict[str, tuple[Any, ...]] = {}
         self._sw_versions: dict[str, tuple[str | None, str | None]] = {}
-        self._tls_reload_pending = False
+        # The certificate the listeners were started with; None when they need a reload
+        self._served_cert: str | None = None
         self._stopped = False
         self._pairing_deadline: float = 0.0
         # When the last window closed. Counts from the start too: the purifier may have been
@@ -460,16 +476,14 @@ class OpenixHub:
     def _new_device_allowed(self, mac: str) -> bool:
         """Whether an unknown purifier with this certificate MAC may join the broker.
 
-        Only a certificate issued in the pairing window that is open now qualifies, so a removed
-        purifier cannot re-add itself with its old certificate (not even while a window is
-        open): it has to be paired again. A window for pairing a known purifier again adds none:
-        its certificate must not be usable to create a second purifier with the same MAC.
+        Only a certificate that a window for new purifiers issued within the last
+        `OFFER_LIFETIME_S` and that was not used yet qualifies, so a removed purifier cannot
+        re-add itself with its old certificate (not even while a window is open): it has to be
+        paired again. The window may have closed meanwhile: a purifier connects about 15 s after
+        it got its certificate and never asks for another one. A window for pairing a known
+        purifier again adds none: its certificate must not create a second purifier.
         """
-        return (
-            self.pairing_active
-            and self._pair_again_id is None
-            and self._ledger.was_issued(_normalize_mac(mac))
-        )
+        return self._ledger.may_enroll(_normalize_mac(mac))
 
     def seed_device(
         self,
@@ -503,6 +517,7 @@ class OpenixHub:
         # Left over from before a reload; whatever still applies is raised again. Before the
         # broker starts, or it could remove one that was only just raised.
         async_clear_all_refused_issues(self.hass)
+        self._served_cert = self.cert_store.server_cert_pem
         await self.mqtt_server.async_start()
         self._stopped = False
         for dev in self.devices.values():
@@ -615,6 +630,7 @@ class OpenixHub:
             return
         if not isinstance(stored, dict):
             return
+        self._ledger.load_enrolling(stored.get("enrolling"))
         devices_blob = stored.get("devices")
         if not isinstance(devices_blob, dict):
             return
@@ -683,7 +699,10 @@ class OpenixHub:
             next_certs = self._ledger.saved_next(dev_id)
             if next_certs:
                 devices[dev_id]["next_certs"] = next_certs
-        return {"devices": devices}
+        payload: dict[str, Any] = {"devices": devices}
+        if enrolling := self._ledger.saved_enrolling():
+            payload["enrolling"] = enrolling
+        return payload
 
     async def _async_save_states(self) -> None:
         """Persist every known purifier's latest state & outage preference to HA storage."""
@@ -707,17 +726,27 @@ class OpenixHub:
         self.renewal_failures = 0
         self.last_renewal_error = None
         if renewed:
-            self._tls_reload_pending = True
-        if self._tls_reload_pending:
-            # Stays pending across retries, so a failed reload is attempted again
-            await self.mqtt_server.async_reload_tls()
-            # An open pairing window must not keep handing out the replaced key and certificate
-            if self.auth_server.is_running:
-                await self.auth_server.async_reload_tls()
-            self._tls_reload_pending = False
-            _LOGGER.info("Openix broker certificate renewed and loaded cleanly")
+            self._served_cert = None
+        await self.async_serve_stored_certificate()
         self._update_issues()
         return renewed
+
+    async def async_serve_stored_certificate(self) -> None:
+        """Reload the listeners unless they already serve the certificate that is stored.
+
+        Compared, not assumed: the store is shared, so a setup flow, or a renewal that was
+        still running when the entry was reloaded, can replace the certificate behind this hub.
+        A reload that fails leaves the difference, so the next check tries again.
+        """
+        stored = self.cert_store.server_cert_pem
+        if self._stopped or stored == self._served_cert:
+            return
+        await self.mqtt_server.async_reload_tls()
+        # A pairing window must not hand out the replaced key and certificate. Also called
+        # when none is open: one may be opening right now with the old ones already read
+        await self.auth_server.async_reload_tls()
+        self._served_cert = stored
+        _LOGGER.info("Openix broker certificate renewed and loaded cleanly")
 
     def get_cert_status(self) -> CertStatus:
         return self.cert_store.get_status()
@@ -740,12 +769,14 @@ class OpenixHub:
         mac = _normalize_mac(mac)
         fingerprint = certificate_fingerprint(ssl.PEM_cert_to_DER_cert(cert_pem))
         self._ledger.record_issued(mac, fingerprint)
+        # Saved before the purifier gets it: it may connect with it after a restart. Home
+        # Assistant's Store logs a failed write and does not report it, so on a full disk
+        # this can be lost; pairing the purifier again repairs that.
         if self._pair_again_id is not None:
-            # Saved before the purifier gets it: it may connect with it after a restart. Home
-            # Assistant's Store logs a failed write and does not report it, so on a full disk
-            # this can be lost; pairing the purifier again repairs that.
             self._ledger.add_next(self._pair_again_id, fingerprint, _utc_now())
-            await self._async_save_states()
+        else:
+            self._ledger.add_enrolling(mac, fingerprint, _utc_now())
+        await self._async_save_states()
 
     def _issue_refusal(self, mac: str, peer_ip: str) -> Refusal | None:
         """Why the pairing server may not give this MAC a certificate now, or None.
@@ -865,6 +896,10 @@ class OpenixHub:
                 translation_domain=DOMAIN, translation_key="cannot_pair_again"
             )
         needs_key = with_key and self.window_key_fits
+        # A purifier the open window refused as already paired keeps asking under the same
+        # address for about two minutes. Its re-pair window keeps the key, or the purifier could
+        # never be answered and would have to be set up again. Any other window gets a new one.
+        kept_key = self.window_key if pair_again_id in self.refused_known else None
         if self.pairing_active and (
             pair_again_id or self._pair_again_id or (needs_key and self.window_key is None)
         ):
@@ -881,7 +916,7 @@ class OpenixHub:
             self._contested_now.clear()
             self._drop_contested_strangers()
             self._pairing_known_ids = set(self.devices)
-            self.auth_server.window_key = new_window_key() if needs_key else None
+            self.auth_server.window_key = (kept_key or new_window_key()) if needs_key else None
             if not needs_key:
                 self._warn_no_window_key(with_key)
         window = self._pairing_window
@@ -974,7 +1009,6 @@ class OpenixHub:
             "broker_host": self.cert_store.broker_host,
             "mqtt_port": self.mqtt_port,
             "auth_url": self.auth_url,
-            "window_key_required": self.window_key is not None,
             "newly_paired": list(self._newly_paired_ids),
             "connected_devices": [
                 d.mac_hint or d.device_id for d in self.devices.values() if d.connected
@@ -1015,8 +1049,8 @@ class OpenixHub:
             # A purifier builds its id from its own MAC (see `_token_in_id`), so an id naming
             # another one was made up, perhaps to occupy that purifier's id before it is paired
             return "its id names another MAC address than its certificate"
-        if not self._ledger.issued_now(mac, fingerprint):
-            return "unknown purifier with a certificate from an earlier pairing window"
+        if not self._ledger.enrolls(mac, fingerprint):
+            return "unknown purifier with a certificate that is not from a recent pairing"
         return None
 
     def _on_certificate_refused(self, dev: OpenixDevice) -> None:
@@ -1221,6 +1255,9 @@ class OpenixHub:
 
     def _on_pairing_device_connected(self, dev: OpenixDevice) -> None:
         if not self.pairing_active:
+            return
+        if self._pair_again_id is not None and dev.device_id != self._pair_again_id:
+            # Late from an earlier window: welcome, but not what this window is waiting for
             return
         is_new = dev.device_id not in self._pairing_known_ids
         # With its new certificate: one that is still on the old one has not been paired again

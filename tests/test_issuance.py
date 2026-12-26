@@ -7,6 +7,7 @@ import hashlib
 import ssl
 
 import pytest
+from openix import issuance as issuance_module
 from openix.certs import certificate_fingerprint, mint_purifier_credentials
 from openix.issuance import OFFER_LIFETIME_S, CertificateLedger, CertificatePin
 
@@ -73,11 +74,11 @@ def test_a_damaged_or_unknown_pin_is_not_readable(raw: object) -> None:
 
 def test_issued_certificates_are_remembered_per_mac_until_the_next_window() -> None:
     ledger = CertificateLedger()
-    assert not ledger.was_issued(MAC)
+    assert not ledger.issued_now(MAC, fp("a"))
     ledger.record_issued(MAC, fp("a"))
-    assert ledger.was_issued(MAC) and not ledger.was_issued(OTHER_MAC)
+    assert ledger.issued_now(MAC, fp("a")) and not ledger.issued_now(OTHER_MAC, fp("a"))
     ledger.start_window()
-    assert not ledger.was_issued(MAC)
+    assert not ledger.issued_now(MAC, fp("a"))
 
 
 def test_only_the_newest_five_unused_certificates_of_a_mac_are_kept() -> None:
@@ -138,7 +139,7 @@ def test_once_one_issued_certificate_has_connected_the_others_no_longer_count() 
     ledger.bind(DEV, MAC, fp("b"), NOW)
     assert not ledger.bind(DEV, MAC, fp("a"), NOW)
     assert ledger.pin(DEV).fingerprint == fp("b")
-    assert ledger.was_issued(MAC)
+    assert ledger.paired_now(DEV, MAC)
 
 
 # ------------------------------------------------------------------ loading and saving
@@ -178,7 +179,7 @@ def test_forgetting_a_purifier_drops_its_pin_and_its_issued_certificates() -> No
     ledger.forget("damaged", "")
     assert ledger.pin(DEV) is None and ledger.saved_pin(DEV) is None
     assert ledger.saved_pin("damaged") is None
-    assert not ledger.was_issued(MAC) and ledger.was_issued(OTHER_MAC)
+    assert not ledger.issued_now(MAC, fp("a")) and ledger.issued_now(OTHER_MAC, fp("b"))
 
 
 # ------------------------------------------------------------------ pairing a known purifier again
@@ -217,7 +218,69 @@ def test_offered_certificates_survive_saving_and_a_new_window() -> None:
     restarted.start_window()
     assert restarted.bind(DEV, MAC, fp("a"), NOW)
     assert restarted.pin(DEV).fingerprint == fp("a")
-    assert restarted.paired_now(DEV, MAC)
+    assert not restarted.paired_now(DEV, MAC)  # accepted, but it is not what this window is for
+
+
+# ------------------------------------------------------------------ purifiers not known yet
+
+
+def test_a_certificate_for_an_unknown_purifier_outlives_its_window_and_a_restart_until_used() -> None:
+    ledger = CertificateLedger()
+    ledger.add_enrolling(MAC, fp("a"), NOW)
+    ledger.add_enrolling(MAC, fp("b"), NOW)  # its first reply got lost, so it asked again
+    restarted = CertificateLedger()
+    restarted.load_enrolling(ledger.saved_enrolling())
+    restarted.start_window()
+    assert restarted.may_enroll(MAC) and restarted.enrolls(MAC, fp("a"))
+    assert not restarted.may_enroll(OTHER_MAC) and not restarted.enrolls(MAC, fp("c"))
+
+    assert restarted.bind(DEV, MAC, fp("b"), NOW)
+    assert restarted.pin(DEV).origin == "paired"
+    assert not restarted.may_enroll(MAC) and restarted.saved_enrolling() == {}
+    assert not restarted.accepts(DEV, MAC, fp("a"))
+
+
+def test_a_removed_purifier_leaves_no_certificate_that_could_enroll_it_again() -> None:
+    ledger = CertificateLedger()
+    ledger.add_enrolling(MAC, fp("a"), NOW)
+    ledger.forget(DEV, MAC)
+    assert not ledger.may_enroll(MAC)
+
+
+def test_a_certificate_for_an_unknown_purifier_never_replaces_a_record() -> None:
+    """The purifier was known without its MAC, so a window for new ones could issue for it."""
+    ledger = CertificateLedger()
+    ledger.add_enrolling(MAC, fp("new"), NOW)
+    ledger.start_window()
+    assert ledger.bind(DEV, MAC, fp("old"), NOW)  # it reconnects with the one it has always used
+    assert ledger.pin(DEV).origin == "adopted"
+    assert not ledger.accepts(DEV, MAC, fp("new")) and not ledger.may_enroll(MAC)
+
+
+@pytest.mark.parametrize("raw", [None, [], "x", {MAC: "x"}, {MAC: [{"fp": "x"}]}, {5: []}])
+def test_damaged_records_of_unknown_purifiers_are_ignored(raw: object) -> None:
+    ledger = CertificateLedger()
+    ledger.load_enrolling(raw)
+    assert ledger.saved_enrolling() == {} and not ledger.may_enroll(MAC)
+
+
+def test_a_corrected_system_clock_does_not_expire_a_certificate_given_out_seconds_ago(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger = CertificateLedger()
+    ledger.add_enrolling(MAC, fp("a"), NOW)
+    corrected = datetime.now(timezone.utc) + timedelta(hours=3)
+    monkeypatch.setattr(issuance_module, "_wall_now", lambda: corrected)
+    assert ledger.enrolls(MAC, fp("a"))
+
+    # Saved with the corrected time, whatever this process started with: the next one has it right
+    saved = ledger.saved_enrolling()
+    restarted = CertificateLedger(lambda: corrected + timedelta(seconds=60))
+    restarted.load_enrolling(saved)
+    assert restarted.enrolls(MAC, fp("a"))
+    much_later = CertificateLedger(lambda: corrected + timedelta(seconds=OFFER_LIFETIME_S + 5))
+    much_later.load_enrolling(saved)
+    assert not much_later.enrolls(MAC, fp("a"))
 
 
 @pytest.mark.parametrize("raw", [None, "text", 7, {"alg": "sha384"}, ["damaged", pin_dict("a", fp="zz")]])

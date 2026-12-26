@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 import test_provisioning
+from openix.auth_server import window_key_check
 from openix.provisioning import (
     HelperDigests,
     OpenixPairPageView,
@@ -53,12 +54,12 @@ def _sha384(text: str) -> str:
 def test_digests_are_of_the_helpers_rendered_without_an_address_of_their_own() -> None:
     # The status address depends on how the request arrived (proxy, scheme); the pinned helper
     # must not, or the hash in the command could never be known in advance.
-    for key_required in (False, True):
-        digests = helper_digests(**SETTINGS, key_required=key_required)
-        assert digests.py == _sha384(render_pair_script(**SETTINGS, key_required=key_required))
-        assert digests.ps1 == _sha384(render_pair_ps1(**SETTINGS, key_required=key_required))
+    for key_check in ("", window_key_check("K" * 16)):
+        digests = helper_digests(**SETTINGS, key_check=key_check)
+        assert digests.py == _sha384(render_pair_script(**SETTINGS, key_check=key_check))
+        assert digests.ps1 == _sha384(render_pair_ps1(**SETTINGS, key_check=key_check))
         assert len(digests.py) == len(digests.ps1) == 96
-    assert helper_digests(**SETTINGS, key_required=True) != helper_digests(**SETTINGS, key_required=False)
+    assert len({helper_digests(**SETTINGS, key_check=window_key_check(k)) for k in (None, "K" * 16, "L" * 16)}) == 3
 
 
 def test_pinned_commands_skip_the_certificate_check_but_carry_the_hash_and_the_status_address() -> None:
@@ -89,8 +90,6 @@ def _pairing_hub(*, key: str | None = None) -> object:
     hub = _fake_hub([], [])
     hub.pairing_active = True
     hub.window_key = key
-    snapshot = {**hub.get_pairing_snapshot(), "window_key_required": key is not None}
-    hub.get_pairing_snapshot = lambda: snapshot
     return hub
 
 

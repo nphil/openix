@@ -284,7 +284,7 @@ def test_concurrent_renewals_never_overlap() -> None:
             await asyncio.sleep(0.02)
             active -= 1
 
-        certs.async_provision_relay = fake_provision  # type: ignore[method-assign]
+        certs._async_provision_relay = fake_provision  # type: ignore[method-assign]
         await asyncio.gather(
             certs.async_renew_if_needed(None, force=True),
             certs.async_renew_if_needed(None, force=True),

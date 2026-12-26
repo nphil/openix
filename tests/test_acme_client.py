@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -693,93 +692,6 @@ def test_relay_rejects_a_hostname_that_does_not_match_the_key(pki: TestPKI) -> N
     assert relay.issue_calls == 0  # never asks for a certificate under a name it did not derive
 
 
-def _relay_call_with_key(relay: FakeRelay, id_key: ed25519.Ed25519PrivateKey) -> IssuedCertResult:
-    async def go() -> IssuedCertResult:
-        async with relay_session(relay) as (session, base):
-            return await request_relay_certificate(session, base, id_key, server_key(), timeout_s=10.0)
-
-    return run(go())
-
-
-def _digest(id_key: ed25519.Ed25519PrivateKey) -> str:
-    raw = id_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return hashlib.sha256(raw).hexdigest()
-
-
-# Issuance is exercised up to 40 hex: past ~50 (with this base domain) the hostname no longer fits
-# an X.509 CN (64 chars), which the relays refuse to be configured for.
-@pytest.mark.parametrize("hex_len", [12, 13, 32, 40])
-def test_relay_may_choose_any_install_id_length_from_12_to_61(pki: TestPKI, hex_len: int) -> None:
-    """Operators can lengthen the hostname binding; the client still checks it against its own key."""
-    id_key = ed25519.Ed25519PrivateKey.generate()
-    host = f"u-{_digest(id_key)[:hex_len]}.ox.test"
-    relay = FakeRelay(pki)
-    relay.hostname_override = ok_json({"hostname": host, "base_domain": "ox.test"})
-    relay.issue_override = lambda _request: web.json_response(
-        {"fullchain_pem": pki.issue(server_key().public_key(), host)}
-    )
-    assert _relay_call_with_key(relay, id_key).hostname == host
-    raw = bytes(32)
-    assert derive_relay_hostname(raw, "ox.test", hex_len) == f"u-{hashlib.sha256(raw).hexdigest()[:hex_len]}.ox.test"
-
-
-@pytest.mark.parametrize(
-    "label_for",
-    [
-        lambda digest: f"u-{digest[:11]}",  # shorter than the 12-hex floor
-        lambda digest: f"u-{'0' * 32}",  # right length, not our key
-        lambda digest: f"u-{digest[:31]}{'f' if digest[31] != 'f' else '0'}",  # last hex digit wrong
-        lambda digest: f"u-{digest[:32]}x",  # not hex
-        lambda digest: f"u-{digest[:62]}",  # longer than the 61-hex ceiling
-    ],
-    ids=["too-short", "foreign-32", "one-digit-off", "not-hex", "too-long"],
-)
-def test_relay_hostname_of_any_length_must_be_a_prefix_of_our_key_digest(pki: TestPKI, label_for: Any) -> None:
-    id_key = ed25519.Ed25519PrivateKey.generate()
-    relay = FakeRelay(pki)
-    relay.hostname_override = ok_json({"hostname": f"{label_for(_digest(id_key))}.ox.test", "base_domain": "ox.test"})
-    with pytest.raises(CertProvisionError) as exc:
-        _relay_call_with_key(relay, id_key)
-    assert exc.value.error_code == "relay_error"
-    assert relay.issue_calls == 0
-
-
-@pytest.mark.parametrize(
-    "hostname",
-    ["*.ox.test", "u-abc.ox.test/../x", "evil host.ox.test", "localhost", "u-abc..ox.test", "-u.ox.test", "a" * 64 + ".ox.test"],
-)
-def test_relay_hostname_without_base_domain_must_still_be_a_dns_name(pki: TestPKI, hostname: str) -> None:
-    relay = FakeRelay(pki)
-    relay.hostname_override = ok_json({"hostname": hostname})
-    with pytest.raises(CertProvisionError) as exc:
-        relay_call(relay)
-    assert exc.value.error_code == "relay_error"
-    assert relay.issue_calls == 0
-
-
-def test_relay_hostname_longer_than_a_certificate_common_name_is_a_relay_error(pki: TestPKI) -> None:
-    """A valid DNS name over 64 characters cannot be a CSR Common Name (X.509 ub-common-name)."""
-    hostname = "u-abcdef123456." + "a" * 50 + ".ox.test"
-    assert len(hostname) > 64
-    relay = FakeRelay(pki)
-    relay.hostname_override = ok_json({"hostname": hostname})
-    with pytest.raises(CertProvisionError, match="too long for a certificate name") as exc:
-        relay_call(relay)
-    assert exc.value.error_code == "relay_error"
-    assert relay.issue_calls == 0
-
-
-def test_relay_hostname_of_exactly_64_characters_still_reaches_issuance(pki: TestPKI) -> None:
-    hostname = "u-abcdef123456." + "a" * 41 + ".ox.test"
-    assert len(hostname) == 64
-    relay = FakeRelay(pki)
-    relay.hostname_override = ok_json({"hostname": hostname})
-    relay.issue_override = ok_json({"error": "stop here"}, status=400)
-    with pytest.raises(CertProvisionError, match="stop here"):
-        relay_call(relay)
-    assert relay.issue_calls == 1
-
-
 @pytest.mark.parametrize(
     ("override", "code"),
     [
@@ -865,57 +777,6 @@ def test_relay_issue_body_variants(pki: TestPKI, override: Any, code: str) -> No
     with pytest.raises(CertProvisionError) as exc:
         relay_call(relay)
     assert exc.value.error_code == code
-
-
-RELAY_KEY = "test-relay-key"  # obvious dummy, never a real access key
-
-
-def relay_call_with_access_key(relay: FakeRelay, access_key: str) -> IssuedCertResult:
-    async def go() -> IssuedCertResult:
-        id_key = ed25519.Ed25519PrivateKey.generate()
-        async with relay_session(relay) as (session, base):
-            return await request_relay_certificate(
-                session, base, id_key, server_key(), timeout_s=10.0, access_key=access_key
-            )
-
-    return run(go())
-
-
-def test_relay_access_key_is_sent_on_both_the_hostname_and_the_issue_request(pki: TestPKI) -> None:
-    relay = FakeRelay(pki, "ox.test")
-    relay.required_key = RELAY_KEY
-    result = relay_call_with_access_key(relay, RELAY_KEY)
-    assert relay.issued_for == [result.hostname]
-    assert relay.seen_keys == [("/v1/hostname", RELAY_KEY), ("/v1/issue", RELAY_KEY)]
-
-
-def test_relay_without_an_access_key_sends_no_key_header_at_all(pki: TestPKI) -> None:
-    default_call, explicit_empty = FakeRelay(pki, "ox.test"), FakeRelay(pki, "ox.test")
-    relay_call(default_call)
-    relay_call_with_access_key(explicit_empty, "")
-    for relay in (default_call, explicit_empty):
-        assert relay.seen_keys == [("/v1/hostname", None), ("/v1/issue", None)]
-
-
-@pytest.mark.parametrize("supplied", ["", "wrong-test-relay-key"], ids=["no-key", "wrong-key"])
-def test_relay_401_on_the_hostname_request_is_reported_as_unauthorized(pki: TestPKI, supplied: str) -> None:
-    relay = FakeRelay(pki, "ox.test")
-    relay.required_key = RELAY_KEY
-    with pytest.raises(CertProvisionError, match="access key") as exc:
-        relay_call_with_access_key(relay, supplied)
-    assert exc.value.error_code == "relay_unauthorized"
-    assert relay.issue_calls == 0
-    if supplied:
-        assert supplied not in str(exc.value)  # the key never ends up in an error message
-
-
-def test_relay_401_on_the_issue_request_is_reported_as_unauthorized_without_the_key(pki: TestPKI) -> None:
-    relay = FakeRelay(pki, "ox.test")
-    relay.issue_override = ok_json({"error": "Unauthorized"}, status=401)
-    with pytest.raises(CertProvisionError, match="access key") as exc:
-        relay_call_with_access_key(relay, RELAY_KEY)
-    assert exc.value.error_code == "relay_unauthorized"
-    assert RELAY_KEY not in str(exc.value)
 
 
 def test_relay_slow_issuance_times_out_as_unreachable(pki: TestPKI) -> None:

@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import test_provisioning
 from openix import auth_server
-from openix.auth_server import WINDOW_KEY_LEN, new_window_key
+from openix.auth_server import WINDOW_KEY_LEN, new_window_key, window_key_check
 from openix.provisioning import OpenixPairPageView, pair_commands, render_pair_ps1, render_pair_script
 from test_auth_edges import MAC, exchange, get, make_server
 from test_provisioning import (
@@ -215,7 +215,7 @@ def test_the_windows_command_passes_the_key_to_the_downloaded_helper_and_still_c
 def key_required(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let `_run_py` and `_run_ps1` render the helpers as they are served while a window needs a key."""
     for name in ("render_pair_script", "render_pair_ps1"):
-        keyed = functools.partial(getattr(test_provisioning, name), key_required=True)
+        keyed = functools.partial(getattr(test_provisioning, name), key_check=window_key_check(KEY))
         monkeypatch.setattr(test_provisioning, name, keyed)
 
 
@@ -276,6 +276,17 @@ def test_the_helper_accepts_only_a_key_of_the_full_length_and_checks_before_any_
     assert srv.received == {} and ha.requests == 0
 
 
+@pytest.mark.parametrize("kind", _HELPERS)
+def test_a_command_from_an_earlier_window_stops_before_touching_the_purifier(
+    tmp_path: Path, kind: str, key_required: None
+) -> None:
+    """Pointed at an address with an old key, a working purifier would go offline and stay so."""
+    res, srv = _run_helper(kind, tmp_path, OLD_KEY)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "from an earlier pairing window" in res.stdout
+    assert srv.received == {}
+
+
 def test_the_helpers_take_the_length_of_the_key_from_the_integration() -> None:
     settings = {"broker_host": BROKER, "auth_url": AUTH, "mqtt_port": PORT}
     assert f"\nWINDOW_KEY_LEN = {WINDOW_KEY_LEN}\n" in render_pair_script(**settings)
@@ -313,20 +324,19 @@ def test_a_request_without_the_right_key_neither_ends_the_wait_nor_is_mentioned_
     assert "has not shown up" in out and _KEY_HINT not in out
 
 
-def test_the_served_helpers_only_say_that_a_key_is_needed() -> None:
+def test_the_served_helpers_carry_a_hash_of_the_key_only() -> None:
     settings = {"broker_host": BROKER, "auth_url": AUTH, "mqtt_port": PORT}
-    assert "KEY_REQUIRED = True" in render_pair_script(**settings, key_required=True)
-    assert "KEY_REQUIRED = False" in render_pair_script(**settings)
-    assert "$KeyRequired = $true" in render_pair_ps1(**settings, key_required=True)
-    assert "$KeyRequired = $false" in render_pair_ps1(**settings)
-    for text in (render_pair_script(**settings, key_required=True), render_pair_ps1(**settings, key_required=True)):
+    assert f"KEY_CHECK = {window_key_check(KEY)!r} " in render_pair_script(**settings, key_check=window_key_check(KEY))
+    assert "KEY_CHECK = '' " in render_pair_script(**settings)
+    assert f"$KeyCheck = '{window_key_check(KEY)}' " in render_pair_ps1(**settings, key_check=window_key_check(KEY))
+    assert "$KeyCheck = '' " in render_pair_ps1(**settings)
+    for text in (render_pair_script(**settings, key_check=window_key_check(KEY)), render_pair_ps1(**settings, key_check=window_key_check(KEY))):
         assert text.isascii() and "@@" not in text
 
 
 def _page(*, required: bool) -> str:
     hub = _fake_hub([], [])
-    snapshot = {**hub.get_pairing_snapshot(), "window_key_required": required}
-    hub.get_pairing_snapshot = lambda: snapshot
+    hub.window_key = KEY if required else None
     return asyncio.run(OpenixPairPageView().get(_page_request(hub))).text
 
 

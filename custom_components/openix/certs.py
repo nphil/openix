@@ -212,8 +212,12 @@ class OpenixCertStore:
         # Serialises first-run key generation: two overlapping loads must never mint two
         # different Local Device CAs (that would orphan every paired purifier).
         self._load_lock = asyncio.Lock()
-        # Serialises renewals so the timer, service call and options flow never order twice.
+        # Held by everything that orders or installs a certificate (timer, service call, setup
+        # and reconfigure flows), so they never order twice or overwrite each other.
         self._renew_lock = asyncio.Lock()
+        # A new certificate that could not be saved. The renewal retries the save with it: a new
+        # order every 15 minutes would use up the relay's daily limit while the disk is full.
+        self._unsaved: dict[str, Any] | None = None
         # The broker key of an attempt that has not been committed yet. Memory only: it is never
         # stored, logged or shown. Kept after a failed attempt because the CA may already have
         # finalized that order (a poll timeout, a relay 502, a cancellation): if it hands the
@@ -259,22 +263,51 @@ class OpenixCertStore:
         await self._store.async_save(self._data)
 
     async def _async_commit(self, changes: dict[str, Any]) -> None:
-        """Apply `changes` as one unit: one new state in memory, one write to storage.
+        """Apply `changes` as one unit: one write to storage, then one new state in memory.
 
         The state is replaced, never edited in place, so whoever holds the previous one (a TLS
-        context being built in a thread) keeps a certificate and key that belong together. If
-        the write fails or is cancelled the previous state comes back, so the caller can retry.
+        context being built in a thread) keeps a certificate and key that belong together. It is
+        replaced only once the new one is on disk, so a pair that could not be saved is never
+        served. A caller that is cancelled still waits for its write, and memory follows the
+        disk: otherwise the next restart would bring up a pair nobody knows about.
         """
-        previous = self._data
-        updated = {**previous, **changes}
-        self._data = updated
+        updated = {**self._data, **changes}
+        write = asyncio.ensure_future(self._async_write(updated))
         try:
-            await self.async_save()
-            await self._async_verify_saved(updated)
-        except BaseException:
-            if self._data is updated:
-                self._data = previous
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await asyncio.wait([write])
+            if not write.cancelled() and write.exception() is None:
+                self._publish(updated)
             raise
+        self._publish(updated)
+
+    def _publish(self, data: dict[str, Any]) -> None:
+        """`data` is on disk: use it, and forget what was kept for another attempt."""
+        self._data = data
+        self._unsaved = None
+        self._pending_server_key = None
+
+    async def _async_write(self, data: dict[str, Any]) -> None:
+        await self._store.async_save(data)
+        await self._async_verify_saved(data)
+
+    async def _async_install_issued(self, changes: dict[str, Any]) -> None:
+        """Install a certificate a CA has just issued; keep it for later if it cannot be saved."""
+        self._unsaved = changes
+        await self._async_commit(changes)
+
+    def _unsaved_renewal(self) -> dict[str, Any] | None:
+        """The unsaved certificate, if it renews what is configured now.
+
+        One from a reconfiguration that failed does not: the user was told it changed nothing.
+        """
+        if self._unsaved is None or any(
+            self._unsaved.get(field, self._data.get(field)) != self._data.get(field)
+            for field in ("mode", "broker_host", "relay_url", "acme_directory")
+        ):
+            return None
+        return self._unsaved
 
     async def _async_verify_saved(self, expected: dict[str, Any]) -> None:
         """Raise unless the broker pair in `expected` is what the storage file now holds.
@@ -338,11 +371,6 @@ class OpenixCertStore:
     @property
     def relay_url(self) -> str:
         return str(self._data.get("relay_url", DEFAULT_RELAY_URL))
-
-    @property
-    def relay_access_key(self) -> str:
-        # Stores written before the optional access key existed have no field: that means no key.
-        return str(self._data.get("relay_access_key", ""))
 
     @property
     def acme_directory(self) -> str:
@@ -422,15 +450,15 @@ class OpenixCertStore:
         self,
         session: aiohttp.ClientSession,
         relay_url: str = DEFAULT_RELAY_URL,
-        relay_access_key: str | None = None,
     ) -> IssuedCertResult:
-        """Issue or renew server certificate via an Openix stateless relay (zero AWS).
-
-        `relay_access_key`: the optional X-Openix-Key of a private relay. None keeps the stored
-        key (automatic renewal), "" clears it, any other value replaces it once issuance works.
-        """
+        """Issue or renew server certificate via an Openix stateless relay (zero AWS)."""
         await self.async_load()
-        access_key = self.relay_access_key if relay_access_key is None else relay_access_key
+        async with self._renew_lock:
+            return await self._async_provision_relay(session, relay_url)
+
+    async def _async_provision_relay(
+        self, session: aiohttp.ClientSession, relay_url: str
+    ) -> IssuedCertResult:
         # The key in use stays until this one is saved (see `_async_new_server_key`)
         server_key = await self._async_new_server_key()
         try:
@@ -439,13 +467,11 @@ class OpenixCertStore:
                 relay_url,
                 self._get_identity_key(),
                 server_key,
-                access_key=access_key,
             )
-            await self._async_commit(
+            await self._async_install_issued(
                 {
                     "mode": CERT_MODE_RELAY,
                     "relay_url": relay_url.rstrip("/"),
-                    "relay_access_key": access_key,
                     "broker_host": result.hostname,
                     "server_cert_pem": result.fullchain_pem,
                     "server_key_pem": dump_private_key_pem(server_key),
@@ -455,7 +481,6 @@ class OpenixCertStore:
         except BaseException as err:
             self._note_failed_attempt(server_key, err)
             raise
-        self._end_attempt(server_key)
         _LOGGER.info(
             "Provisioned Amazon Root CA 1 certificate for %s via relay (expires %s)",
             result.hostname,
@@ -474,6 +499,20 @@ class OpenixCertStore:
     ) -> IssuedCertResult:
         """Issue or renew server certificate directly via the user's own AWS ACM Public ACME."""
         await self.async_load()
+        async with self._renew_lock:
+            return await self._async_provision_aws_acme(
+                session, hostname, directory_url, eab_kid=eab_kid, eab_hmac=eab_hmac
+            )
+
+    async def _async_provision_aws_acme(
+        self,
+        session: aiohttp.ClientSession,
+        hostname: str,
+        directory_url: str,
+        *,
+        eab_kid: str | None = None,
+        eab_hmac: str | None = None,
+    ) -> IssuedCertResult:
         host = hostname.strip().lower()
         directory = directory_url.strip()
 
@@ -516,7 +555,7 @@ class OpenixCertStore:
             )
 
             # Persist only the registered ACME account key & URL; EAB secrets are NOT stored.
-            await self._async_commit(
+            await self._async_install_issued(
                 {
                     "mode": CERT_MODE_AWS_ACME,
                     "broker_host": result.hostname,
@@ -531,7 +570,6 @@ class OpenixCertStore:
         except BaseException as err:
             self._note_failed_attempt(server_key, err)
             raise
-        self._end_attempt(server_key)
         _LOGGER.info(
             "Provisioned Amazon Root CA 1 certificate for %s via AWS ACME (expires %s)",
             result.hostname,
@@ -551,15 +589,16 @@ class OpenixCertStore:
         _, not_after = validate_c545_chain(
             fullchain_pem, host, private_key_pem=private_key_pem
         )
-        await self._async_commit(
-            {
-                "mode": CERT_MODE_MANUAL,
-                "broker_host": host,
-                "server_cert_pem": fullchain_pem.strip() + "\n",
-                "server_key_pem": private_key_pem.strip() + "\n",
-                "not_after": not_after.isoformat(),
-            }
-        )
+        async with self._renew_lock:
+            await self._async_commit(
+                {
+                    "mode": CERT_MODE_MANUAL,
+                    "broker_host": host,
+                    "server_cert_pem": fullchain_pem.strip() + "\n",
+                    "server_key_pem": private_key_pem.strip() + "\n",
+                    "not_after": not_after.isoformat(),
+                }
+            )
         _LOGGER.info(
             "Installed verified manual certificate for %s (expires %s)",
             host,
@@ -583,14 +622,17 @@ class OpenixCertStore:
             if not force and status.valid and not status.needs_renewal:
                 return False
 
+            if (unsaved := self._unsaved_renewal()) is not None:
+                await self._async_commit(unsaved)
+                return True
+
             if self.mode == CERT_MODE_RELAY:
-                # No access key argument: async_provision_relay then reuses the stored key.
-                await self.async_provision_relay(session, self.relay_url)
+                await self._async_provision_relay(session, self.relay_url)
                 return True
             if self.mode == CERT_MODE_AWS_ACME:
                 if not self.broker_host or not self.acme_directory:
                     raise CertProvisionError("Missing saved AWS ACME configuration for renewal")
-                await self.async_provision_aws_acme(
+                await self._async_provision_aws_acme(
                     session, self.broker_host, self.acme_directory
                 )
                 return True

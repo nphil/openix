@@ -19,7 +19,7 @@ why it is still so.
 | Which certificate a purifier may use | SHA-384 fingerprint of the certificate | `certs.py:certificate_fingerprint`, `issuance.py` | Openix |
 | Which pairing helper a one-liner may run | SHA-384 of the helper file, shown in the command; the download itself skips the certificate check | `provisioning.py:helper_digests`, `pair_commands` | Openix. Not a secret: it ties the download to the page that showed the command |
 | One-time token at `/auth` | 10 random characters from Python's `secrets`, valid 5 minutes; a purifier being re-paired gets those of its last pairing, which are part of its device id | `auth_server.py` | Length and format follow Winix's server |
-| Key of a pairing window, part of the `/auth` address | 16 random letters and digits (about 95 bits) from Python's `secrets`; new for every window, only in memory; compared in constant time | `auth_server.py:new_window_key`, `_without_key` | Openix. Length: the firmware accepts about 63 characters for the whole address |
+| Key of a pairing window, part of the `/auth` address | 16 random letters and digits (about 95 bits) from Python's `secrets`; new for every window, only in memory; compared in constant time. The served helpers carry its SHA-256, to recognise a command from an earlier window | `auth_server.py:new_window_key`, `_without_key` | Openix. Length: the firmware accepts about 63 characters for the whole address |
 | Wi-Fi setup over the purifier's hotspot | AES-128-ECB, key derived from the MAC and 4 random bytes that are sent in the clear | `provisioning.py` (own AES code in the Python helper, .NET in the PowerShell one), `tools/softap_provision.py` | Firmware |
 
 Two consequences worth knowing:
@@ -43,7 +43,7 @@ above, so somebody recording that exchange in radio range can read it. What limi
 | What | Algorithm | Where | Fixed by |
 | :--- | :--- | :--- | :--- |
 | Identity of an installation at the relay | Ed25519; signs the time and the SHA-256 of the certificate request | `certs.py`, `acme.py`; checked in `relay/server.py` and `relay/worker/src/index.js` | Openix (R1) |
-| Installation's hostname | first 12 (up to 61) hex digits of the SHA-256 of the Ed25519 public key | `acme.py:derive_relay_hostname`, both relays | Openix (R1) |
+| Installation's hostname | first 12 hex digits of the SHA-256 of the Ed25519 public key | `acme.py:derive_relay_hostname`, both relays | Openix (R1) |
 | ACME account key | ECDSA P-256 when Openix creates it; the client also accepts P-384 and RSA | `acme.py:generate_account_key` | Openix (R1) |
 | ACME account binding (EAB) | HMAC-SHA-256 with a key from AWS | `acme.py` | AWS |
 | Check of the issued chain | SHA-256 fingerprints of Amazon Root CA 1 (both forms) | `acme.py:validate_c545_chain`, Worker | Openix; identifies a public certificate, not a secret |
@@ -52,8 +52,7 @@ above, so somebody recording that exchange in radio range can read it. What limi
 ## Keys at rest
 
 `.storage/openix.certs` (file mode `0600`) holds, unencrypted like every Home Assistant secret: the
-Local Device CA key, the broker key, the relay identity key and, if used, the ACME account key and the
-access key of a private relay. EAB secrets are not stored. The file is part of Home Assistant backups. **Whoever has the CA key can sign a certificate for any purifier**, but
+Local Device CA key, the broker key, the relay identity key and, if used, the ACME account key. EAB secrets are not stored. The file is part of Home Assistant backups. **Whoever has the CA key can sign a certificate for any purifier**, but
 the broker still refuses it for a purifier that has a recorded fingerprint. A purifier's own private
 key is never stored; it exists only while it is being sent.
 

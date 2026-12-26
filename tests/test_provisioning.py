@@ -1154,6 +1154,7 @@ def test_windows_command_neither_runs_nor_touches_a_file_that_already_has_its_na
 def _fake_hub(events: list[dict], newly: list[str]):
     return SimpleNamespace(
         pairing_active=True,
+        window_key=None,
         mqtt_port=8883,
         auth_url="https://openix.example.com:47000/auth",
         cert_store=SimpleNamespace(broker_host="openix.example.com"),
@@ -1187,7 +1188,7 @@ def test_pair_page_shows_one_command_per_os_with_copy_buttons_and_checklist() ->
     page = resp.text
     digests = helper_digests(
         broker_host="openix.example.com", auth_url="https://openix.example.com:47000/auth",
-        mqtt_port=8883, key_required=False,
+        mqtt_port=8883, key_check="",
     )
     mac, win = pair_commands("http://ha.local:8123", None, digests)  # pinned to the hub's helpers
     assert resp.status == 200

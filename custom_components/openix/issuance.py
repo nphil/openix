@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
+import time
 from typing import Any, Literal, cast
 
 from .certs import FINGERPRINT_ALG
@@ -71,8 +72,22 @@ class CertificatePin:
         return cls(fingerprint=fingerprint, origin=cast(PinOrigin, origin), at=at, alg=cast(str, alg))
 
 
-def _utc_now() -> datetime:
+def _wall_now() -> datetime:
+    """The system clock: the only time that means something to the next process."""
     return datetime.now(timezone.utc)
+
+
+_UTC_AT_START = _wall_now()
+_MONOTONIC_AT_START = time.monotonic()
+
+
+def _utc_now() -> datetime:
+    """The time, without the jumps of the system clock while Home Assistant runs.
+
+    A board without a battery clock corrects its time after the start. Measured with that, a
+    certificate given out seconds ago could look expired, and its purifier would be locked out.
+    """
+    return _UTC_AT_START + timedelta(seconds=time.monotonic() - _MONOTONIC_AT_START)
 
 
 def _parse_time(raw: object) -> datetime | None:
@@ -87,7 +102,7 @@ def _parse_time(raw: object) -> datetime | None:
 
 @dataclass(frozen=True)
 class _Offer:
-    """A certificate offered to a known purifier, and when it was issued."""
+    """A certificate handed out but not used yet, and when it was issued."""
 
     pin: CertificatePin
     issued: datetime
@@ -104,6 +119,11 @@ class CertificateLedger:
         # Device id -> certificates offered while pairing it again, newest last. Unlike `_issued`
         # these are saved: the purifier may already use one when Home Assistant restarts.
         self._next: dict[str, list[_Offer]] = {}
+        # MAC -> certificates issued to a purifier not known yet, newest last. Saved as well, and
+        # independent of the window: the purifier needs about 15 s from its certificate to its
+        # first connection and never asks again, so a window that closes (or a restart) in
+        # between must not lock it out.
+        self._enrolling: dict[str, list[_Offer]] = {}
         self._claims: dict[str, str] = {}  # MAC -> address that got a certificate for it first
         # The known purifier the current window re-pairs, or None when it is for new ones
         self._window_for: str | None = None
@@ -112,34 +132,44 @@ class CertificateLedger:
         # The module function is looked up on every call so the HA tests can move time on
         return self._clock() if self._clock is not None else _utc_now()
 
+    def _wall(self) -> datetime:
+        return self._clock() if self._clock is not None else _wall_now()
+
     def _fresh(self, offer: _Offer, now: datetime) -> bool:
         return (now - offer.issued).total_seconds() <= OFFER_LIFETIME_S
 
-    def _drop_expired(self, device_id: str, now: datetime) -> bool:
-        """Forget this purifier's expired offers; True when there were any."""
-        offers = self._next.get(device_id, [])
+    def _drop_expired(self, store: dict[str, list[_Offer]], key: str, now: datetime) -> bool:
+        """Forget the expired offers under `key`; True when there were any."""
+        offers = store.get(key, [])
         fresh = [offer for offer in offers if self._fresh(offer, now)]
         if len(fresh) == len(offers):
             return False
         if fresh:
-            self._next[device_id] = fresh
+            store[key] = fresh
         else:
-            del self._next[device_id]
+            del store[key]
         return True
 
     def start_window(self, for_device: str | None = None) -> bool:
-        """A fresh pairing window: what earlier ones issued no longer counts.
+        """A fresh pairing window: nothing issued earlier counts as paired in it.
 
         `for_device` is the known purifier the window is for, or None for new purifiers.
         Closing a window does not call this, so a purifier that connects a moment after its
-        window closed is still recognised as re-paired. Expired offers go as well; True when
-        there were any, so the caller knows to save.
+        window closed is still recognised as re-paired. Certificates handed out earlier stay
+        usable for their lifetime. Expired ones go; True when there were any, so the caller
+        knows to save.
         """
         self._issued.clear()
         self._claims.clear()
         self._window_for = for_device
         now = self._now()
-        return any([self._drop_expired(device_id, now) for device_id in list(self._next)])
+        return any(
+            [
+                self._drop_expired(store, key, now)
+                for store in (self._next, self._enrolling)
+                for key in list(store)
+            ]
+        )
 
     def claim(self, mac: str, address: str) -> None:
         """This address is about to get a certificate for this MAC. The first one keeps it."""
@@ -154,9 +184,6 @@ class CertificateLedger:
 
     def record_issued(self, mac: str, fingerprint: str) -> None:
         self._issued[mac] = [*self._issued.get(mac, []), fingerprint][-MAX_ISSUED_PER_MAC:]
-
-    def was_issued(self, mac: str) -> bool:
-        return mac in self._issued
 
     def issued_now(self, mac: str, fingerprint: str) -> bool:
         """Whether this very certificate was issued in the current window."""
@@ -194,13 +221,23 @@ class CertificateLedger:
 
     def bind(self, device_id: str, mac: str, fingerprint: str, now: str) -> bool:
         """Note that a purifier connected with this certificate; True when its pin changed."""
-        self._drop_expired(device_id, self._now())
-        if self._is_new_for(device_id, mac, fingerprint):
-            # It took this one, so the other certificates issued to it are spare copies
-            self._issued[mac] = [fingerprint]
+        self._drop_expired(self._next, device_id, self._now())
+        has_record = device_id in self._pins or device_id in self._unreadable
+        # `_enrolling` is for purifiers without a record only: it must never replace one
+        enrolls = not has_record and self.enrolls(mac, fingerprint)
+        if not has_record:
+            self._enrolling.pop(mac, None)
+        if enrolls or self._is_new_for(device_id, mac, fingerprint):
+            # It took this one, so the other certificates issued to it are spare copies. Only one
+            # issued in the current window counts as paired in it (`paired_now`): a purifier that
+            # is late from an earlier window must not finish the wizard of another one.
+            if self.issued_now(mac, fingerprint):
+                self._issued[mac] = [fingerprint]
+            else:
+                self._issued.pop(mac, None)
             self._next.pop(device_id, None)
             origin: PinOrigin = "paired"
-        elif device_id in self._pins or device_id in self._unreadable:
+        elif has_record:
             return False
         else:
             origin = "adopted"
@@ -216,10 +253,30 @@ class CertificateLedger:
         pin = self._pins.get(device_id)
         return pin is not None and self.issued_now(mac, pin.fingerprint)
 
+    def _add_offer(self, store: dict[str, list[_Offer]], key: str, fingerprint: str, now: str) -> None:
+        offer = _Offer(CertificatePin(fingerprint=fingerprint, origin="paired", at=now), self._now())
+        store[key] = [*store.get(key, []), offer][-MAX_ISSUED_PER_MAC:]
+
     def add_next(self, device_id: str, fingerprint: str, now: str) -> None:
         """A certificate is about to be offered to a purifier that already has one."""
-        offer = _Offer(CertificatePin(fingerprint=fingerprint, origin="paired", at=now), self._now())
-        self._next[device_id] = [*self._next.get(device_id, []), offer][-MAX_ISSUED_PER_MAC:]
+        self._add_offer(self._next, device_id, fingerprint, now)
+
+    def add_enrolling(self, mac: str, fingerprint: str, now: str) -> None:
+        """A certificate is about to be given to a purifier that is not known yet."""
+        self._add_offer(self._enrolling, mac, fingerprint, now)
+
+    def may_enroll(self, mac: str) -> bool:
+        """Whether a purifier not known yet holds a certificate it has not used so far."""
+        now = self._now()
+        return any(self._fresh(offer, now) for offer in self._enrolling.get(mac, ()))
+
+    def enrolls(self, mac: str, fingerprint: str) -> bool:
+        """Whether this very certificate was given to a purifier not known yet, and is unused."""
+        now = self._now()
+        return any(
+            offer.pin.fingerprint == fingerprint and self._fresh(offer, now)
+            for offer in self._enrolling.get(mac, ())
+        )
 
     def drop_unused(self, device_id: str, mac: str) -> bool:
         """The purifier still uses its pinned certificate, so it never took a newer one.
@@ -234,33 +291,56 @@ class CertificateLedger:
         return True
 
     def load_next(self, device_id: str, raw: Any) -> None:
+        """Take over the stored offers to a known purifier."""
+        self._load_offers(self._next, device_id, raw)
+
+    def load_enrolling(self, raw: Any) -> None:
+        """Take over the stored certificates of purifiers that were not known yet."""
+        for mac, offers in raw.items() if isinstance(raw, dict) else ():
+            if isinstance(mac, str):
+                self._load_offers(self._enrolling, mac, offers)
+
+    def _load_offers(self, store: dict[str, list[_Offer]], key: str, raw: Any) -> None:
         """Take over stored offers. A damaged one is dropped: at worst, pair the purifier again.
 
         An offer saved without a usable issue time counts as issued now, at loading. So does
         one from the future: the clock may have been wrong when it was saved, as it can be
         right after a power cut, before the time is synchronised.
         """
-        now = self._now()
+        now, wall = self._now(), self._wall()
         offers: list[_Offer] = []
         for entry in raw if isinstance(raw, list) else []:
             pin = CertificatePin.from_dict(entry)
             if pin is None:
                 continue
             issued = _parse_time(entry.get("issued"))
-            offers.append(_Offer(pin, issued if issued is not None and issued <= now else now))
+            age = wall - issued if issued is not None and issued <= wall else timedelta(0)
+            offers.append(_Offer(pin, now - age))
         fresh = [offer for offer in offers if self._fresh(offer, now)]
         if fresh:
-            self._next[device_id] = fresh[-MAX_ISSUED_PER_MAC:]
+            store[key] = fresh[-MAX_ISSUED_PER_MAC:]
 
     def saved_next(self, device_id: str) -> list[dict[str, str]]:
-        """What to store for the offers to this purifier; expired ones are left out.
+        """What to store for the offers to this purifier."""
+        return self._saved_offers(self._next, device_id)
+
+    def saved_enrolling(self) -> dict[str, list[dict[str, str]]]:
+        """What to store for the purifiers that are not known yet, by MAC."""
+        saved = {mac: self._saved_offers(self._enrolling, mac) for mac in self._enrolling}
+        return {mac: offers for mac, offers in saved.items() if offers}
+
+    def _saved_offers(self, store: dict[str, list[_Offer]], key: str) -> list[dict[str, str]]:
+        """Offers in their stored form; expired ones are left out.
 
         The issue time is an extra field next to the pin's own, which an older release ignores.
         """
-        now = self._now()
+        now, wall = self._now(), self._wall()
         return [
-            {**offer.pin.to_dict(), "issued": offer.issued.isoformat(timespec="seconds")}
-            for offer in self._next.get(device_id, ())
+            {
+                **offer.pin.to_dict(),
+                "issued": (wall - (now - offer.issued)).isoformat(timespec="seconds"),
+            }
+            for offer in store.get(key, ())
             if self._fresh(offer, now)
         ]
 
@@ -289,5 +369,6 @@ class CertificateLedger:
         self._pins.pop(device_id, None)
         self._unreadable.pop(device_id, None)
         self._next.pop(device_id, None)
+        self._enrolling.pop(mac, None)
         self._issued.pop(mac, None)
         self._claims.pop(mac, None)

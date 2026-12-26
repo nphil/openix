@@ -98,7 +98,6 @@ Openix solves this cleanly:
 | :--- | :--- | :--- |
 | **Certificate & domain mode** | every setup | How Openix gets the certificate the purifiers require. Quick Setup needs nothing from you; the other two use a domain you own. |
 | **Certificate relay URL** | Quick Setup | Keep the default unless you run your own relay. |
-| **Relay access key** | Quick Setup | Optional. Only for a private relay whose operator set `OPENIX_ACCESS_KEY`; leave it empty for the public relay. It is stored in Home Assistant's config storage and redacted from diagnostics; on Reconfigure, leaving it empty removes it. |
 | **Broker hostname** | your own domain | The full name the purifiers will connect to, for example `openix.yourdomain.com` (no `https://`, no port). |
 | **AWS ACME directory URL** | AWS ACME | The ACME directory address AWS Certificate Manager shows for your account. |
 | **EAB key ID / EAB HMAC key** | AWS ACME | The one-time External Account Binding values from AWS Certificate Manager. Needed only the first time; the HMAC key is not stored. |
@@ -357,6 +356,10 @@ node relay/worker/test_worker.mjs
 python3 tools/softap_provision.py --self-test
 node --check custom_components/openix/www/openix-card.js
 ```
+
+## Thanks
+
+[@sumgup0](https://github.com/sumgup0) contributed the certificate-to-purifier binding, the one-time pairing key, Re-pair a Purifier, the automatic tests on every change, and the firmware experiments 19-28 in the research log, all checked on real C545s.
 
 ## License
 
