@@ -14,7 +14,7 @@ import sys
 from unittest.mock import patch
 
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -25,6 +25,7 @@ from homeassistant.core import Event, HomeAssistant, State  # noqa: E402
 from homeassistant.helpers import entity_registry as er  # noqa: E402
 
 from custom_components.openix import mqtt_server  # noqa: E402
+from custom_components.openix import certs as certs_module  # noqa: E402
 from custom_components.openix import hub as hub_module  # noqa: E402
 from custom_components.openix.certs import (  # noqa: E402
     STORAGE_KEY,
@@ -44,6 +45,7 @@ from custom_components.openix.const import (  # noqa: E402
     DOMAIN,
 )
 from custom_components.openix.hub import OpenixHub  # noqa: E402
+from custom_components.openix.runtime import get_loaded_hub  # noqa: E402
 
 from openix_harness import (  # noqa: E402
     DEVICE_ID,
@@ -87,9 +89,16 @@ def _offline_certificates(hass_storage: dict, pki: Pki) -> Iterator[None]:
     async def _no_network(*_args, **_kwargs):
         raise AssertionError("Openix tried to renew its certificate over the network")
 
+    def _read_harness_storage(path: str):
+        # The harness keeps every Store in `hass_storage` and writes no files, so the check that
+        # a new broker pair reached the disk reads the same envelope from there (keyed by name)
+        envelope = copy.deepcopy(hass_storage.get(Path(path).name))
+        return envelope.get("data") if isinstance(envelope, dict) else None
+
     with (
         patch.object(OpenixCertStore, "get_status", _valid_status),
         patch.object(OpenixCertStore, "async_renew_if_needed", _no_network),
+        patch.object(certs_module, "_read_saved_data", _read_harness_storage),
     ):
         yield
 
@@ -137,6 +146,8 @@ async def async_setup_openix(hass: HomeAssistant, entry: MockConfigEntry) -> Ope
     await hass.async_block_till_done()
     hub: OpenixHub = entry.runtime_data
     hub.mqtt_server.command_timeout_s = 0.3
+    # Looked up per request: a reload creates another hub
+    FakePurifier.window_key = staticmethod(lambda: getattr(get_loaded_hub(hass), "window_key", None))
     return hub
 
 
@@ -184,9 +195,18 @@ def online(
     """Connect the fake purifier and let it report the given attributes (a full A210)."""
 
     async def _online(**attrs: str) -> FakePurifier:
-        await purifier.connect()
-        await purifier.report(**attrs)
-        await wait_for(lambda: hub.devices[DEVICE_ID].has_status, message="first A210")
+        # A purifier the hub does not know yet may only join with a certificate issued in the
+        # current pairing window, so pair it the real way (/auth) first; close the window after.
+        if DEVICE_ID not in hub.devices:
+            await hub.async_start_pairing()
+            await purifier.provision(hub.auth_port)
+        try:
+            await purifier.connect()
+            await purifier.report(**attrs)
+            await wait_for(lambda: hub.devices[DEVICE_ID].has_status, message="first A210")
+        finally:
+            if hub.pairing_active:
+                await hub.async_stop_pairing()
         await hass.async_block_till_done()
         return purifier
 

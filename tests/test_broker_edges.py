@@ -339,6 +339,68 @@ async def test_unbound_idle_session_just_closes(rig: Rig, monkeypatch: pytest.Mo
     assert link.writer.closed and not rig.server.devices and not rig.updates
 
 
+def test_a_session_has_thirty_seconds_after_connack_to_bind_a_purifier() -> None:
+    assert mqtt_mod.UNBOUND_SESSION_TIMEOUT_S == 30.0
+
+
+async def _keep_pinging(link: Link) -> None:
+    """Stay alive the way a client may: PINGREQ well inside its keepalive, but never subscribe."""
+    while not link.task.done():
+        link.send(b"\xc0\x00")
+        await asyncio.sleep(0.02)
+
+
+@scenario()
+async def test_a_session_that_never_binds_a_purifier_is_closed_even_while_it_pings(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It holds a valid device certificate, so it could otherwise fill the connection caps
+    monkeypatch.setattr(mqtt_mod, "UNBOUND_SESSION_TIMEOUT_S", 0.2)
+    link = Link(rig.server)
+    await link.connect()
+    pinger = asyncio.create_task(_keep_pinging(link))
+    try:
+        await asyncio.wait_for(asyncio.shield(link.task), 2.0)
+    finally:
+        pinger.cancel()
+    assert link.writer.closed and not rig.server.devices and not rig.updates
+
+
+@scenario()
+async def test_a_silent_session_that_never_binds_is_closed_before_its_idle_timeout(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mqtt_mod, "UNBOUND_SESSION_TIMEOUT_S", 0.2)
+    link = Link(rig.server)
+    await link.connect()  # an idle timeout of 150 s
+    await asyncio.wait_for(asyncio.shield(link.task), 2.0)
+    assert link.writer.closed
+
+
+@scenario()
+async def test_a_bound_session_outlives_the_time_given_for_binding(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mqtt_mod, "UNBOUND_SESSION_TIMEOUT_S", 0.1)
+    link = Link(rig.server)
+    await link.attach()
+    pinger = asyncio.create_task(_keep_pinging(link))
+    await asyncio.sleep(0.4)
+    pinger.cancel()
+    assert not link.task.done() and dev_of(rig).connected
+    await sync(link)
+
+
+@scenario()
+async def test_a_session_bound_by_a_report_outlives_the_time_given_for_binding(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mqtt_mod, "UNBOUND_SESSION_TIMEOUT_S", 0.1)
+    link = Link(rig.server)
+    await link.connect()
+    link.event("A100", None)
+    await asyncio.sleep(0.3)
+    assert not link.task.done() and dev_of(rig).connected
+
+
 @scenario()
 async def test_socket_error_ends_the_session_and_marks_the_device_offline(rig: Rig) -> None:
     link = Link(rig.server)
@@ -439,7 +501,7 @@ async def test_publish_acknowledgement_matches_its_qos(rig: Rig) -> None:
 
 
 @scenario()
-async def test_subscribe_grants_at_most_qos1_and_rejects_foreign_topics(rig: Rig) -> None:
+async def test_subscribe_grants_at_most_qos1_rejects_foreign_topics_and_a_second_purifier(rig: Rig) -> None:
     link = Link(rig.server)
     await link.connect()
     codes = await link.subscribe(
@@ -450,10 +512,52 @@ async def test_subscribe_grants_at_most_qos1_and_rejects_foreign_topics(rig: Rig
         ("Winix/Event/Air01/C545/x", 1),
         ("Winix/Control/Air01/C710_US/SECOND", 0),
     )
-    assert codes == [1, 0x80, 0x80, 0x80, 0x80, 0]
-    assert set(rig.server.devices) == {DEV, "SECOND"}  # nothing bound for the rejected ones
-    assert rig.server.devices["SECOND"].model_id == "C710_US"
-    assert dev_of(rig).connected
+    assert codes == [1, 0x80, 0x80, 0x80, 0x80, 0x80]
+    assert set(rig.server.devices) == {DEV}  # nothing bound for the rejected ones
+    # One certificate speaks for one purifier: asking for a second one ends the session
+    await asyncio.wait_for(link.task, 2.0)
+    assert link.writer.closed and not dev_of(rig).connected
+
+
+def one_line_each(caplog: pytest.LogCaptureFixture, limit: int) -> list[str]:
+    messages = [r.getMessage() for r in caplog.records if r.name == mqtt_mod.__name__]
+    for message in messages:
+        assert message.isprintable() and message.isascii(), message
+        assert len(message) <= limit, len(message)
+    return messages
+
+
+@pytest.mark.parametrize(
+    "topic", ["evil\n2026-12-21 ERROR forged \x1b[31mline", "x" * 5000], ids=["newline", "long"]
+)
+@scenario()
+async def test_a_rejected_topic_is_logged_escaped_and_bounded(
+    rig: Rig, caplog: pytest.LogCaptureFixture, topic: str
+) -> None:
+    caplog.set_level("WARNING")
+    link = Link(rig.server)
+    await link.connect()
+    assert await link.subscribe((topic, 1)) == [0x80]
+    (message,) = one_line_each(caplog, 200)
+    assert "Rejected unexpected MQTT subscribe topic" in message and topic[:4] in message
+    await link.finish()
+
+
+@scenario()
+async def test_debug_lines_escape_and_bound_what_a_client_chose(rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG")
+    link = Link(rig.server)
+    await link.attach()
+    link.event("A210\nforged", {"A02": "1"})
+    link.event("A210", {"A02": "1", "A99": "\u202e" * 5000})
+    await sync(link)
+    assert dev_of(rig).state.power is True  # the odd report was still applied
+    await link.finish()
+    stranger = Link(rig.server, cn="someone\nforged" + "x" * 500)
+    await stranger.finish()
+    messages = one_line_each(caplog, 600)
+    assert sum("event" in m for m in messages) == 2
+    assert any("Accepted mTLS connection" in m and "someone" in m for m in messages)
 
 
 @scenario()
@@ -462,6 +566,35 @@ async def test_subscribe_with_only_rejected_topics_binds_nothing(rig: Rig) -> No
     await link.connect()
     assert await link.subscribe(("Winix/Control/Air01/C545/+", 1)) == [0x80]
     assert not rig.server.devices and not rig.new
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["C545 x", "C5\n45 WARNING forged", "A" * 33, "-C545", "C545\u00e9", "C545;rm"],
+)
+@scenario()
+async def test_subscribe_with_a_malformed_model_id_is_refused_and_binds_nothing(rig: Rig, model: str) -> None:
+    # The model id is logged, saved and shown as the device name, so it gets the same
+    # treatment as the device id: a short ASCII token, or the bind is refused.
+    link = Link(rig.server)
+    await link.connect()
+    assert await link.subscribe((f"Winix/Control/Air01/{model}/{DEV}", 1)) == [0x80]
+    assert not rig.server.devices and not rig.new
+
+
+@scenario()
+async def test_a_report_naming_a_malformed_model_id_is_ignored(rig: Rig) -> None:
+    link = Link(rig.server)
+    await link.attach()
+    link.event("A210", {"A02": "1"}, model="C5\n45")
+    await sync(link)
+    assert dev_of(rig).model_id == "C545" and not dev_of(rig).state.power
+
+
+@scenario()
+async def test_a_stored_malformed_model_id_falls_back_to_the_default(rig: Rig) -> None:
+    assert rig.server.seed_device("SEEDED1", model_id="C5\n45 " + "A" * 100).model_id == "C545"
+    assert rig.server.seed_device("SEEDED2", model_id="C710_US").model_id == "C710_US"
 
 
 @scenario()
@@ -474,11 +607,13 @@ async def test_malformed_subscribe_ends_the_session(rig: Rig) -> None:
 
 
 @scenario()
-async def test_client_without_a_certificate_name_binds_without_a_mac(rig: Rig) -> None:
+async def test_client_without_a_purifier_certificate_name_is_refused_and_disconnected(rig: Rig) -> None:
     link = Link(rig.server, cn=None, peer=None)
-    await link.attach()
-    dev = dev_of(rig)
-    assert (dev.client_cn, dev.mac_hint, dev.peer_ip) == ("", "", "unknown")
+    await link.connect()
+    assert await link.subscribe() == [0x80]
+    await asyncio.wait_for(link.task, 2.0)
+    assert link.writer.closed
+    assert not rig.server.devices and not rig.new
 
 
 @scenario()
@@ -879,8 +1014,9 @@ async def test_speed_requests_take_only_the_steps_they_need(
 async def test_unsupported_speed_is_rejected_before_anything_is_sent(rig: Rig) -> None:
     link, _dev = await running_purifier(rig)
     for bad in ("warp", "off", ""):
-        with pytest.raises(ValueError):
+        with pytest.raises(OpenixCommandError) as err:
             await rig.server.async_set_speed(DEV, bad)
+        assert err.value.reason == "unsupported_speed"
     assert not link.commands
 
 
@@ -1024,3 +1160,70 @@ def test_starting_twice_keeps_the_same_listener_and_reload_swaps_it() -> None:
         assert not server.is_running
 
     asyncio.run(go())
+
+
+@scenario()
+async def test_a_superseded_session_applies_nothing_it_receives_before_its_socket_is_closed(rig: Rig) -> None:
+    first = Link(rig.server)
+    await first.attach()
+    first.writer.reader = None  # a real TLS close takes a while: packets can still come in
+    second = Link(rig.server)
+    await second.attach()
+    dev = dev_of(rig)
+    assert dev.writer is second.writer and first.writer.closed
+    rig.updates.clear()
+
+    first.event("A210", {"A02": "1", "A03": "02", "A04": "03"})
+    await settle(lambda: first.task.done() or dev.state.has_status)
+
+    assert not dev.state.has_status and rig.updates == []
+    await asyncio.wait_for(first.task, 2.0)
+    assert dev.writer is second.writer and dev.connected
+    await sync(second)
+
+
+# ------------------------------------------------------------------ removing a purifier
+
+
+@scenario()
+async def test_removing_a_connected_purifier_closes_its_session_without_a_last_update(rig: Rig) -> None:
+    link = Link(rig.server)
+    await link.attach()
+    dev = dev_of(rig)
+    rig.updates.clear()
+
+    # Already received, but not yet processed when the purifier is removed
+    link.event("A210", {"A02": "1", "A03": "02", "A04": "03"})
+    await rig.server.async_remove_device(DEV)
+    await asyncio.wait_for(link.task, 2.0)
+
+    assert link.writer.closed and DEV not in rig.server.devices
+    assert not dev.connected and dev.writer is None
+    assert rig.updates == [] and not dev.state.has_status
+
+
+@scenario()
+async def test_removing_a_purifier_ends_its_running_command_without_an_update(rig: Rig) -> None:
+    link = Link(rig.server, simulate=True)
+    await link.attach()
+    link.ignore = {"A03"}
+    dev = dev_of(rig)
+    # Power on is confirmed and its update held back; the mode change then stays unanswered
+    command = asyncio.create_task(rig.server.async_set_auto(DEV))
+    await settle(lambda: dev.update_held and dev.pending is not None and dev.pending.attr_key == "A03")
+    rig.updates.clear()
+
+    await rig.server.async_remove_device(DEV)
+    with pytest.raises(OpenixCommandError):
+        await asyncio.wait_for(command, 2.0)
+    assert rig.updates == []
+
+
+@scenario()
+async def test_removing_an_unknown_or_disconnected_purifier_is_harmless(rig: Rig) -> None:
+    await rig.server.async_remove_device("nobody")
+    link = Link(rig.server)
+    await link.attach()
+    await link.finish()
+    await rig.server.async_remove_device(DEV)
+    assert rig.server.devices == {}

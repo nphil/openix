@@ -9,14 +9,19 @@ Serves three Home Assistant HTTP views:
 
 from __future__ import annotations
 
+import hashlib
 import html
+import ipaddress
 import json
+import re
+from typing import NamedTuple
 
 from aiohttp import web
 
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
+from .auth_server import WINDOW_KEY_LEN
 from .const import (
     PAIR_PAGE_PATH,
     PAIR_PS1_PATH,
@@ -28,20 +33,209 @@ from .runtime import get_loaded_hub
 # Scripts and status must never be served from a browser/proxy cache (they embed live settings).
 _NO_STORE = {"Cache-Control": "no-store"}
 
+# Masking for the unauthenticated /openix/pair/status JSON. The hub's pairing log embeds the
+# purifier MAC (colon form or bare, also inside Winix device ids) and its LAN address; anyone
+# who can reach Home Assistant while the window is open may poll that endpoint, so only the last
+# two MAC octets survive (enough to tell two purifiers apart in the log) and addresses are hidden.
+# The authenticated config-flow wizard reads the hub snapshot directly and keeps full detail.
+_MAC_SEPARATED_RE = re.compile(
+    r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"
+)
+_MAC_BARE_RE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
+# Candidate address tokens; each is confirmed with ipaddress so plain numbers and times stay.
+_ADDRESS_TOKEN_RE = re.compile(r"[0-9A-Fa-f:.]*[:.][0-9A-Fa-f:.]*(?:%[0-9A-Za-z_.-]+)?")
+_ADDRESS_HIDDEN = "[address hidden]"
 
-def pair_commands(ha_base: str) -> tuple[str, str]:
+
+def _mask_address_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    core = token.rstrip(".:")
+    try:
+        ipaddress.ip_address(core.split("%", 1)[0])
+    except ValueError:
+        return token
+    return _ADDRESS_HIDDEN + token[len(core) :]
+
+
+def redact_pairing_text(text: str) -> str:
+    """Mask MAC addresses to their last two octets and hide IPv4/IPv6 addresses."""
+    text = _MAC_SEPARATED_RE.sub(lambda m: "**:**:**:**:" + m.group(0)[-5:].replace("-", ":"), text)
+    text = _MAC_BARE_RE.sub(lambda m: "********" + m.group(0)[-4:], text)
+    return _ADDRESS_TOKEN_RE.sub(_mask_address_token, text)
+
+
+def mac_tail(mac: str) -> str:
+    """The last two octets of a full MAC, which the log lines show anyway; "" for anything else."""
+    bare = re.sub(r"[:-]", "", mac)
+    return bare[-4:].upper() if re.fullmatch(r"[0-9A-Fa-f]{12}", bare) else ""
+
+
+# Stands in the page's commands until its script puts in the key. The helper rejects it.
+_KEY_PLACEHOLDER = "KEY_FROM_HOME_ASSISTANT"
+
+
+# Asks the helper views for the helper as it was hashed: without the status address, which
+# depends on how the request arrives (scheme, Host, a proxy in between).
+PINNED_QUERY = "pinned"
+
+
+class HelperDigests(NamedTuple):
+    """SHA-384 (lower-case hex) of each helper as served with `?pinned`."""
+
+    py: str
+    ps1: str
+
+
+def helper_digests(
+    *, broker_host: str, auth_url: str, mqtt_port: int, key_required: bool
+) -> HelperDigests:
+    """What the one-liners must find in the file they downloaded before they run it.
+
+    The commands are shown by the logged-in wizard or the pairing page; the download may cross a
+    connection nobody can vouch for (plain http, or https with a self-signed certificate that
+    the download tools refuse). With the hash in the command, whoever can alter the download
+    can no longer alter what runs. Somebody who can alter the page that shows the command
+    still can; that is the same as before.
+    """
+    return HelperDigests(
+        py=_sha384(
+            render_pair_script(
+                broker_host=broker_host,
+                auth_url=auth_url,
+                mqtt_port=mqtt_port,
+                key_required=key_required,
+            )
+        ),
+        ps1=_sha384(
+            render_pair_ps1(
+                broker_host=broker_host,
+                auth_url=auth_url,
+                mqtt_port=mqtt_port,
+                key_required=key_required,
+            )
+        ),
+    )
+
+
+def _sha384(text: str) -> str:
+    return hashlib.sha384(text.encode("utf-8")).hexdigest()
+
+
+_NOT_OFFERED = "The downloaded helper is not the one Home Assistant offered. Nothing was run. Copy the command again."
+# Unless the file (argv 1) has the SHA-384 in argv 2, prints _NOT_OFFERED to stderr and exits 1
+# (sys.exit with a string). The message comes from the check itself, so any other failure of this
+# step (no python3, the macOS stub that offers the developer tools, an unreadable file) shows its
+# own error instead. It sits inside a single-quoted shell argument: no quote of either kind in it.
+_PY_HASH_CHECK = (
+    "import hashlib,sys;"
+    'hashlib.sha384(open(sys.argv[1],"rb").read()).hexdigest()==sys.argv[2] '
+    f'or sys.exit("{_NOT_OFFERED}")'
+)
+
+
+def pair_commands(
+    ha_base: str, window_key: str | None = None, digests: HelperDigests | None = None
+) -> tuple[str, str]:
     """One copy-paste command per OS: download the helper to a temp file and run it.
+
+    With `digests` the download skips the certificate check and the file is run only if its
+    SHA-384 matches (see `helper_digests`); the status address is then passed as an argument,
+    because the pinned helper has none of its own. Without them (no hub to render for) the
+    commands rely on the connection, as they always did.
+
+    `window_key` goes only into what the logged-in wizard shows: this module's views answer
+    without a login, so neither the page nor the helpers they serve may contain it.
 
     A temp file (not a pipe) keeps the keyboard free for the helper's questions.
     Returns (mac_linux_command, windows_powershell_command).
     """
     base = ha_base.rstrip("/")
-    mac = f'f="${{TMPDIR:-/tmp}}/openix_pair.py"; curl -fsSL {base}{PAIR_SCRIPT_PATH} -o "$f" && python3 "$f"'
+    # The URL is always a single-quoted literal, so nothing in it can end the argument or expand.
+    pinned = f"?{PINNED_QUERY}" if digests is not None else ""
+    script_url = _sh_single_quoted(f"{base}{PAIR_SCRIPT_PATH}{pinned}")
+    ps1_url = _ps_single_quoted(f"{base}{PAIR_PS1_PATH}{pinned}")
+    status_url = f"{base}{PAIR_STATUS_PATH}"
+    # /tmp is shared: mktemp creates an owner-only file under a name nobody can prepare in advance
+    # (the template must end in the X's for macOS), and -I keeps python3 from importing modules
+    # that someone else left next to it. The trap removes the file, also after Ctrl-C (INT is named
+    # because not every shell runs the EXIT trap then); the subshell keeps it out of the user's
+    # shell and returns the status of the step that failed.
+    mac_key = f" --window-key {window_key}" if window_key else ""
+    if digests is None:
+        mac_run = f'curl -fsSL {script_url} -o "$f" && python3 -I "$f"{mac_key}'
+    else:
+        # -k: the hash vouches for the file, so a self-signed certificate must not stop the
+        # download. The check runs only after curl succeeded and prints its own message.
+        mac_run = (
+            f'curl -fsSLk {script_url} -o "$f" && '
+            f"python3 -I -c '{_PY_HASH_CHECK}' \"$f\" {digests.py} && "
+            f'python3 -I "$f" --status-url {_sh_single_quoted(status_url)}{mac_key}'
+        )
+    mac = (
+        '(f="$(mktemp "${TMPDIR:-/tmp}/openix_pair.XXXXXX")" && '
+        """trap 'rm -f "$f"' EXIT INT && """
+        f"{mac_run})"
+    )
+    # The same for Windows: a random name, and New-Item without -Force fails if it is taken. It must
+    # end in .ps1 for -File. Stop makes a failed step end the command instead of running whatever is
+    # in the file; & { } keeps that setting and $f out of the user's session. finally also runs
+    # after Ctrl-C. The block always sets $? to True, so cmd reports the helper's status once more.
+    win_key = f" -WindowKey {window_key}" if window_key else ""
+    if digests is None:
+        win_get = f"irm '{ps1_url}' -OutFile $f; "
+        win_args = win_key
+    else:
+        # curl.exe (in Windows since 10 1803) and not irm: Windows PowerShell 5.1 has no way to
+        # skip the certificate check for one request. The Windows copy by its full path, not
+        # whichever curl.exe comes first on PATH. A native program's failure is not an error to
+        # PowerShell, hence the explicit throw. Without it (older Windows, Server 2016) irm
+        # downloads instead, with its normal certificate check: that works over plain http or
+        # with a certificate the computer trusts, and Stop makes its failure end the command.
+        # Either way the hash is checked before anything runs. -ne compares without regard to case.
+        win_get = (
+            '$c="$env:SystemRoot\\System32\\curl.exe"; '
+            f"if (Test-Path -LiteralPath $c) {{ & $c -fsSLk -o $f '{ps1_url}'; "
+            "if ($LASTEXITCODE) { throw 'Could not download the pairing helper from Home Assistant.' } } "
+            f"else {{ irm '{ps1_url}' -OutFile $f }}; "
+            f"if ((Get-FileHash -LiteralPath $f -Algorithm SHA384).Hash -ne '{digests.ps1}') "
+            f"{{ throw '{_NOT_OFFERED}' }}; "
+        )
+        win_args = f" -StatusUrl '{_ps_single_quoted(status_url)}'{win_key}"
     win = (
-        f'$f="$env:TEMP\\openix_pair.ps1"; irm {base}{PAIR_PS1_PATH} -OutFile $f; '
-        "powershell -NoProfile -ExecutionPolicy Bypass -File $f"
+        "& { $ErrorActionPreference='Stop'; "
+        '$f="$env:TEMP\\openix_pair.$([guid]::NewGuid()).ps1"; $null=New-Item $f -ItemType File; '
+        f"try {{ {win_get}"
+        f"powershell -NoProfile -ExecutionPolicy Bypass -File $f{win_args}"
+        " } finally { Remove-Item -LiteralPath $f } }; cmd /c exit $LASTEXITCODE"
     )
     return mac, win
+
+
+def _sh_single_quoted(value: str) -> str:
+    """Quote for a POSIX shell: a single-quoted literal, with each ' written as '\\''."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+# The pair page builds its commands from the Host header the visitor sent. A real browser only
+# sends a hostname, IPv4 or bracketed IPv6 plus an optional port; anything else (quotes, $, `,
+# ;, spaces) has no business in a copy-paste shell command, so the page refuses to render it.
+_HOST_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+_SAFE_HOST_RE = re.compile(
+    rf"(?:{_HOST_LABEL}(?:\.{_HOST_LABEL})*\.?|\[(?P<ipv6>[0-9A-Fa-f:.]+)\])(?::[0-9]{{1,5}})?"
+)
+
+
+def is_safe_host(host: str) -> bool:
+    """True if a Host header is a plain hostname/IPv4/[IPv6] with an optional port."""
+    match = _SAFE_HOST_RE.fullmatch(host)
+    if match is None:
+        return False
+    if match.group("ipv6") is not None:
+        try:
+            ipaddress.IPv6Address(match.group("ipv6"))
+        except ValueError:
+            return False
+    return True
 
 
 def render_pair_script(
@@ -50,6 +244,7 @@ def render_pair_script(
     auth_url: str,
     mqtt_port: int,
     status_url: str = "",
+    key_required: bool = False,
 ) -> str:
     """Generate a zero-dependency Python 3 SoftAP provisioning script pre-filled for this HA."""
     return f'''#!/usr/bin/env python3
@@ -60,7 +255,7 @@ Works on macOS, Windows, Linux, and Android Termux.
 
 Steps:
   1. Run:  python3 openix_pair.py
-  2. Hold the Wi-Fi button on your Winix C545 for 3 seconds until it blinks.
+  2. Hold the Wi-Fi button on your Winix C545 for 3 seconds, even if its light already blinks.
   3. Join the "WINIX SMART" Wi-Fi network on this computer. The script waits for it.
 """
 
@@ -73,18 +268,25 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import json
 import ssl
+import unicodedata
 import urllib.request
 
 DEFAULT_BROKER_HOST = {broker_host!r}
 DEFAULT_AUTH_URL = {auth_url!r}
 DEFAULT_MQTT_PORT = {int(mqtt_port)}
 DEFAULT_STATUS_URL = {status_url!r}
+KEY_REQUIRED = {key_required!r}
+WINDOW_KEY_LEN = {int(WINDOW_KEY_LEN)}
 DEFAULT_CA_URL = "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem"
 HOTSPOT_WAIT_S = 300
 CONFIRM_WAIT_S = 90
+STATUS_MAX_BYTES = 65536  # bounds what an unchecked answer can make the helper hold
+STATUS_DEADLINE_S = 8.0
+STATUS_CHUNK_BYTES = 4096
 
 # ---------------------------------------------------------------------------
 # Pure-Python AES-128-ECB + PKCS7 (zero external dependencies)
@@ -392,15 +594,47 @@ def detect_home_ssid():
         return ""
 
 
-def fetch_status(url):
-    """Read Home Assistant's non-secret pairing status. None if it cannot be reached."""
+def _read_status(url, deadline, result):
+    """The request itself; appends the status to `result` if it arrived whole and in time."""
     try:
         ctx = ssl._create_unverified_context() if url.lower().startswith("https") else None  # status only, nothing secret
-        with urllib.request.urlopen(url, timeout=4.0, context=ctx) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data if isinstance(data, dict) else None
+        with urllib.request.urlopen(url, timeout=min(4.0, STATUS_DEADLINE_S), context=ctx) as resp:
+            body = b""
+            while len(body) <= STATUS_MAX_BYTES:
+                if time.monotonic() > deadline:
+                    return
+                chunk = resp.read1(STATUS_CHUNK_BYTES)
+                if not chunk:
+                    break
+                body += chunk
+            if len(body) > STATUS_MAX_BYTES:
+                return
+        data = json.loads(body.decode("utf-8"))
+        if isinstance(data, dict) and time.monotonic() <= deadline:
+            result.append(data)
     except Exception:
-        return None
+        pass
+
+
+def fetch_status(url):
+    """Read Home Assistant's non-secret pairing status. None if it cannot be reached."""
+    # The certificate is not checked here, so whoever answers is not vouched for. The timeout of
+    # urlopen counts per socket operation, so headers or a body that drip in could hold it for as
+    # long as the sender likes. The request therefore runs in its own thread, and this one waits
+    # for it only until the deadline: connecting, the headers and the body are all inside it. The
+    # size is capped as well. A thread left behind is a daemon and ends with its next socket error.
+    deadline = time.monotonic() + STATUS_DEADLINE_S
+    result = []
+    worker = threading.Thread(target=_read_status, args=(url, deadline, result), daemon=True)
+    worker.start()
+    worker.join(STATUS_DEADLINE_S)
+    return result[0] if result and not worker.is_alive() else None
+
+
+def printable(text):
+    """Escape control characters for display: whoever broadcasts nearby chooses the Wi-Fi names in the scan."""
+    unsafe = ("Cc", "Cf", "Zl", "Zp")  # control, format (bidi), line and paragraph separators
+    return "".join(repr(c)[1:-1] if unicodedata.category(c) in unsafe else c for c in text)
 
 
 def connect_softap(args):
@@ -416,13 +650,13 @@ def connect_softap(args):
             if not patient or time.monotonic() >= deadline:
                 print(f"\\n[ERROR] Could not reach purifier at {{args.host}}:{{args.port}} ({{err}}).")
                 print("  -> Make sure your computer is joined to the 'WINIX SMART' Wi-Fi network")
-                print("     (hold the purifier's Wi-Fi button 3 seconds until it blinks, then join it).")
+                print("     (hold the purifier's Wi-Fi button 3 seconds, even if its light already blinks, then join it).")
                 print("  -> If two purifiers are blinking, switch the other one off: only one hotspot can be joined at a time.")
                 print("  -> Turn off mobile data / VPN if your computer routes traffic away from Wi-Fi.")
                 return None
             if not announced:
                 announced = True
-                print("      1) Hold the purifier's Wi-Fi button for 3 seconds until its light blinks.")
+                print("      1) Hold the purifier's Wi-Fi button for 3 seconds, even if its light already blinks.")
                 print("      2) On this computer, join the Wi-Fi network whose name starts with 'WINIX SMART'.")
                 print("      Waiting for it (this continues by itself; press Ctrl-C to cancel)...")
             elif time.monotonic() - last_note >= 30:
@@ -455,7 +689,7 @@ def choose_network(args, unique, home_ssid=None):
             return chosen
         print(f"[ERROR] Wi-Fi network {{args.ssid!r}} was not found in the purifier's 2.4 GHz scan.")
         if unique:
-            print("        Networks the purifier can see:", ", ".join(a["ssid"] for a in unique[:10]))
+            print("        Networks the purifier can see:", ", ".join(printable(a["ssid"]) for a in unique[:10]))
         print("        -> The purifier only supports 2.4 GHz: make sure your router's 2.4 GHz band is on (not 5 GHz only).")
         print("        -> Hidden network? Re-run with --bssid <router MAC address> to send it anyway.")
         return None
@@ -469,11 +703,11 @@ def choose_network(args, unique, home_ssid=None):
     print("\\n      Select your home 2.4 GHz Wi-Fi network:")
     for idx, item in enumerate(shown, 1):
         mark = "   <- your current Wi-Fi" if item is default_item else ""
-        print(f"        {{idx:2d}}) {{item['ssid']}}  (ch {{item['channel']}}, {{item['rssi']}} dBm){{mark}}")
+        print(f"        {{idx:2d}}) {{printable(item['ssid'])}}  (ch {{item['channel']}}, {{item['rssi']}} dBm){{mark}}")
     print("         0) My network is not listed (hidden, or 5 GHz only)")
     prompt = f"\\n      Enter number (0-{{len(shown)}})"
     if default_item is not None:
-        prompt += f', or press Enter to use "{{default_item["ssid"]}}"'
+        prompt += f', or press Enter to use "{{printable(default_item["ssid"])}}"'
     while True:
         raw_pick = input(prompt + ": ").strip()
         if raw_pick == "" and default_item is not None:
@@ -485,7 +719,34 @@ def choose_network(args, unique, home_ssid=None):
         print(f"      Please enter a number between 0 and {{len(shown)}}.")
 
 
-def finish_pairing(args, baseline):
+def event_key(event):
+    return (str(event.get("time")), str(event.get("message")))
+
+
+def status_events(status):
+    events = status.get("events") if status else None
+    return [e for e in events if isinstance(e, dict)] if isinstance(events, list) else []
+
+
+def refusal_of(status, mac, seen):
+    """Why Home Assistant last refused this purifier since we started; "" if it did not."""
+    tail = "".join(c for c in mac if c.isalnum())[-4:].upper()
+    stage = ""
+    for event in status_events(status):
+        if event.get("mac_tail") == tail and event_key(event) not in seen:
+            stage = event.get("stage", "")
+    return stage if stage in ("already_paired", "other_purifier", "second_address") else ""
+
+
+def key_refused_since(status, seen):
+    """Whether Home Assistant refused a request for a wrong or missing key since we started.
+
+    Such a request names no purifier, and any device on the network can send one: only a hint.
+    """
+    return any(e.get("stage") == "window_key" and event_key(e) not in seen for e in status_events(status))
+
+
+def finish_pairing(args, baseline, mac, seen):
     print("\\n[SUCCESS] Credentials sent!")
     print("  -> The purifier now switches off its setup Wi-Fi. Your computer normally hops back to your")
     print("     home Wi-Fi by itself; if it does not, join your home Wi-Fi again by hand.")
@@ -498,18 +759,33 @@ def finish_pairing(args, baseline):
     deadline = time.monotonic() + args.confirm_seconds
     reached = False
     window_closed = False
+    refusal = ""
+    key_refused = False
     try:
         while True:
             status = fetch_status(args.status_url)
             if status is not None:
                 reached = True
+                key_refused = key_refused or key_refused_since(status, seen)
                 try:
                     count = int(status.get("newly_paired_count", 0) or 0)
                 except (TypeError, ValueError):
                     count = 0
                 if count > (baseline or 0):
                     print("\\n[DONE] Your purifier is connected to Home Assistant.")
-                    print("       Go back to the Home Assistant screen to name it.\\n")
+                    print("       Go back to the Home Assistant screen to finish.\\n")
+                    return
+                refusal = refusal_of(status, mac, seen) or refusal
+                if refusal in ("already_paired", "other_purifier"):
+                    if refusal == "already_paired":
+                        print("\\n[NOTE] This purifier is already paired, so Home Assistant did not pair it as a new one.")
+                        print("       It is offline now. Do this right away, while it is still asking:")
+                        print("       In Home Assistant, choose Re-pair a Purifier (also under Configure) and pick this one.")
+                    else:
+                        print("\\n[NOTE] The pairing window in Home Assistant is open for a different purifier.")
+                        print("       In Home Assistant, open Configure -> Pair a New Purifier if this one is new, or")
+                        print("       Re-pair a Purifier if it is already there.")
+                    print("       If its light still blinks 2 minutes after that, run this helper again.\\n")
                     return
                 if status.get("active") is False:
                     window_closed = True
@@ -525,16 +801,32 @@ def finish_pairing(args, baseline):
         print("       Look at the Home Assistant screen: it moves on by itself when the purifier connects.")
     elif window_closed:
         print("\\n[NOTE] The pairing window in Home Assistant has closed before the purifier showed up.")
-        print("       Open Configure -> Pair a New Purifier in Home Assistant, then run this helper again.")
+        print("       In Home Assistant, open Configure -> Pair a New Purifier (or Re-pair a Purifier, if it")
+        print("       is already there), then run this helper again.")
     else:
         print("\\n[NOTE] The purifier has not shown up in Home Assistant yet. Check:")
+    if refusal == "second_address":
+        print("  0. Home Assistant refused this purifier, because a device at another address had already asked for")
+        print("     its pairing. Close the pairing screen in Home Assistant, open it again and run this helper again.")
     print("  1. The purifier's Wi-Fi light is solid. If it still blinks, hold the Wi-Fi button 3 seconds and run this helper again.")
     print("  2. This computer is back on your home Wi-Fi, and the Home Assistant pairing screen is still open.")
     print(f"  3. Your router resolves {{args.broker_host}} to Home Assistant's address.\\n")
+    if key_refused:
+        print("[NOTE] Home Assistant refused a request with a wrong or missing pairing key. If that was this purifier,")
+        print("       copy the command from Home Assistant again (the key changes with every pairing window), hold")
+        print("       the purifier's Wi-Fi button again and run that command.\\n")
 
 
 def run(args):
     print("\\n=== Openix Guided Purifier Pairer ===")
+    key = args.window_key
+    if (KEY_REQUIRED and not key) or (
+        key and (len(key) != WINDOW_KEY_LEN or not re.fullmatch("[A-Za-z0-9]+", key))
+    ):
+        print("[ERROR] The key of this pairing window is missing or incomplete.")
+        print("        Copy the whole command from the pairing screen in Home Assistant again and run that.\\n")
+        return 2
+    auth_url = args.auth_url + "/" + key if key else args.auth_url
     print(f"Target Home Assistant broker: {{args.broker_host}}:{{args.mqtt_port}}")
     print(f"Local setup endpoint:         {{args.auth_url}}\\n")
 
@@ -543,9 +835,11 @@ def run(args):
     if home_ssid:
         print(f"Home Wi-Fi detected: {{home_ssid!r}} (offered as the default choice below)\\n")
     baseline = None
+    logged_before = set()  # what Home Assistant had logged before we started
     if args.status_url:
         first = fetch_status(args.status_url)
         if first is not None:
+            logged_before = set(event_key(e) for e in status_events(first))
             try:
                 baseline = int(first.get("newly_paired_count", 0) or 0)
             except (TypeError, ValueError):
@@ -587,15 +881,18 @@ def run(args):
         print("[3/5] Sending Home Assistant local endpoints (DP0200)...")
         hdr2 = make_header(0x00, 0x02)
         body2 = bytearray(struct.pack("<H", 4))
-        for u in (DEFAULT_CA_URL, "", args.auth_url, args.broker_host):
+        for u in (DEFAULT_CA_URL, "", auth_url, args.broker_host):
             ub = u.encode("utf-8")
             body2.extend(struct.pack("<H", len(ub)) + ub)
         body2.extend(struct.pack("<H", args.mqtt_port))
         body2.append(args.region & 0xFF)
+        # The handshake settled which MAC case the purifier keys with. Later replies use
+        # that key only: trying the other case again accepts garbage about once in 256
+        # replies, because PKCS7 unpadding passes by chance.
         skey = derive_secret_key(rkey, mac_ascii)
         sock.sendall(struct.pack("<I", len(hdr2) + len(body2)) + hdr2 + aes_ecb_encrypt_pkcs7(bytes(body2), skey))
         _, enc2 = recv_packet(sock)
-        plain2, _ = decrypt_response(enc2, rkey, mac_ascii.decode())
+        plain2 = aes_ecb_decrypt_pkcs7(enc2, skey)
         if not plain2 or plain2[0] != 0:
             print(f"[ERROR] Purifier rejected local endpoint configuration (code={{plain2.hex()}}).")
             return 1
@@ -605,7 +902,7 @@ def run(args):
         hdr3 = make_header(0x00, 0x03)
         sock.sendall(struct.pack("<I", len(hdr3)) + hdr3)
         _, enc3 = recv_packet(sock)
-        plain3, _ = decrypt_response(enc3, rkey, mac_ascii.decode())
+        plain3 = aes_ecb_decrypt_pkcs7(enc3, skey)
         aps = sorted(parse_dp0301(plain3), key=lambda x: x["rssi"], reverse=True)
         # Keep strongest AP per SSID for clean menu
         unique = []
@@ -633,14 +930,14 @@ def run(args):
         body4 = struct.pack("<H", len(sb)) + sb + struct.pack("<H", len(pb)) + pb + bytes.fromhex(normalize_mac(chosen["bssid"]))
         sock.sendall(struct.pack("<I", len(hdr4) + len(body4)) + hdr4 + aes_ecb_encrypt_pkcs7(body4, skey))
         _, enc4 = recv_packet(sock)
-        plain4, _ = decrypt_response(enc4, rkey, mac_ascii.decode())
+        plain4 = aes_ecb_decrypt_pkcs7(enc4, skey)
         if not plain4 or plain4[0] != 0:
             print("[ERROR] Purifier rejected Wi-Fi credentials.")
             return 1
     finally:
         sock.close()
 
-    finish_pairing(args, baseline)
+    finish_pairing(args, baseline, mac, logged_before)
     return 0
 
 
@@ -656,6 +953,7 @@ def main():
     ap.add_argument("--mac", help="Purifier MAC (auto-detected if omitted)")
     ap.add_argument("--broker-host", default=DEFAULT_BROKER_HOST)
     ap.add_argument("--auth-url", default=DEFAULT_AUTH_URL)
+    ap.add_argument("--window-key", default="", help="Key of the open pairing window, shown by Home Assistant")
     ap.add_argument("--mqtt-port", type=int, default=DEFAULT_MQTT_PORT)
     ap.add_argument("--region", type=int, default=1, help="1=US/TW, 2=EU")
     ap.add_argument("--ssid", help="Home 2.4 GHz Wi-Fi name (interactive picker if omitted)")
@@ -677,7 +975,7 @@ def main():
         return 1
     except socket.timeout:
         print("\\n[ERROR] The purifier stopped answering.")
-        print("  -> Hold its Wi-Fi button 3 seconds until it blinks, re-join 'WINIX SMART', and run this helper again.")
+        print("  -> Hold its Wi-Fi button 3 seconds, even if its light already blinks, re-join 'WINIX SMART', and run this helper again.")
         return 1
     except OSError as err:
         print(f"\\n[ERROR] Lost contact with the purifier ({{err}}).")
@@ -696,7 +994,7 @@ if __name__ == "__main__":
 _PS1_TEMPLATE = r'''# Openix Guided Winix C545 Pairer for Windows (zero installs - built-in PowerShell/.NET)
 # Steps:
 #   1. Run:  powershell -ExecutionPolicy Bypass -File .\openix_pair.ps1
-#   2. Hold the Wi-Fi button on your Winix C545 for 3 seconds until it blinks.
+#   2. Hold the Wi-Fi button on your Winix C545 for 3 seconds, even if its light already blinks.
 #   3. Join the "WINIX SMART" Wi-Fi network on this PC. The script waits for it.
 
 param(
@@ -705,6 +1003,7 @@ param(
     [string]$Mac = "",
     [string]$BrokerHost = '@@BROKER_HOST@@',
     [string]$AuthUrl = '@@AUTH_URL@@',
+    [string]$WindowKey = "",
     [int]$MqttPort = @@MQTT_PORT@@,
     [int]$Region = 1,
     [string]$Ssid = "",
@@ -718,6 +1017,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$KeyRequired = @@KEY_REQUIRED@@
+$WindowKeyLen = @@WINDOW_KEY_LEN@@
 $DefaultCaUrl = "http://winix-iot-dev-repo.s3.amazonaws.com/rootCA/mqtt/AmazonRootCA1.pem"
 $Magic = [System.Text.Encoding]::ASCII.GetBytes("GEN2")
 
@@ -884,6 +1185,12 @@ function Get-UsableSsid([string]$name) {
     return $name
 }
 
+# Escape control, bidi and line-separator characters for display: whoever broadcasts nearby
+# chooses the Wi-Fi names in the scan. Only for text shown on screen, never for what is sent.
+function Format-Printable([string]$text) {
+    return [regex]::Replace($text, '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+}
+
 # Best-effort name of the Wi-Fi this PC is on right now. Never throws; "" if unknown.
 function Get-HomeSsid {
     try {
@@ -898,8 +1205,25 @@ function Get-HomeSsid {
 }
 
 # Home Assistant's non-secret pairing status; $null if it cannot be reached.
+# Home Assistant's pairing status, or $null. Without a certificate check, as in pair.py: Home
+# Assistant often has a self-signed certificate, the status holds nothing secret, and it only
+# decides which message is shown. curl.exe (in Windows since 10 1803) because Windows PowerShell
+# 5.1 cannot skip the check for one request; without it, the checked request is all there is.
+# Whoever answers is not vouched for, so the time and the size of the answer are both capped.
+# Looked for at its fixed place and not with Get-Command: for a command that does not exist,
+# Get-Command first analyses every installed module, about a second each time this is called.
 function Get-PairStatus([string]$url) {
-    try { return Invoke-RestMethod -Uri $url -TimeoutSec 4 -UseBasicParsing } catch { return $null }
+    try {
+        $curl = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\curl.exe' } else { '' }
+        if ($curl -and (Test-Path -LiteralPath $curl)) {
+            $raw = & $curl -k -s -f --max-time 4 --max-filesize 65536 $url 2>$null
+            $failed = $LASTEXITCODE -ne 0
+            $global:LASTEXITCODE = 0  # or a failed request would end up as this helper's exit status
+            if ($failed) { return $null }
+            return (($raw -join [string][char]10) | ConvertFrom-Json)
+        }
+        return Invoke-RestMethod -Uri $url -TimeoutSec 4 -UseBasicParsing
+    } catch { return $null }
 }
 
 function Get-PairCount($st) {
@@ -932,13 +1256,13 @@ function Connect-SoftAp {
         if ((-not $patient) -or [DateTime]::UtcNow -ge $deadline) {
             Write-Host "`n[ERROR] Could not reach purifier at $SoftApHost`:$SoftApPort ($why)." -ForegroundColor Red
             Write-Host "  -> Make sure this Windows PC is connected to the 'WINIX SMART' Wi-Fi network"
-            Write-Host "     (hold the purifier's Wi-Fi button 3 seconds until it blinks, then join it)."
+            Write-Host "     (hold the purifier's Wi-Fi button 3 seconds, even if its light already blinks, then join it)."
             Write-Host "  -> If two purifiers are blinking, switch the other one off: only one hotspot can be joined at a time."
             return $null
         }
         if (-not $announced) {
             $announced = $true
-            Write-Host "      1) Hold the purifier's Wi-Fi button for 3 seconds until its light blinks."
+            Write-Host "      1) Hold the purifier's Wi-Fi button for 3 seconds, even if its light already blinks."
             Write-Host "      2) On this PC, join the Wi-Fi network whose name starts with 'WINIX SMART'."
             Write-Host "      Waiting for it (this continues by itself; press Ctrl-C to cancel)..."
         } elseif (([DateTime]::UtcNow - $lastNote).TotalSeconds -ge 30) {
@@ -949,7 +1273,40 @@ function Connect-SoftAp {
     }
 }
 
-function Finish-Pairing([int]$baseline) {
+function Get-PairEvents($st) {
+    try {
+        if ($st -and $st.PSObject.Properties['events']) { return @($st.events | Where-Object { $_ }) }
+    } catch {}
+    return @()
+}
+
+function Get-EventKey($e) { return "$($e.time) $($e.message)" }
+
+# Why Home Assistant last refused this purifier since we started; "" if it did not.
+function Get-PairRefusal($st, [string]$mac, [string[]]$seen) {
+    $hex = $mac -replace '[^0-9A-Fa-f]', ''
+    if ($hex.Length -lt 4) { return "" }
+    $tail = $hex.Substring($hex.Length - 4).ToUpperInvariant()
+    $stage = ""
+    foreach ($e in (Get-PairEvents $st)) {
+        if ($e.PSObject.Properties['mac_tail'] -and $e.mac_tail -eq $tail -and
+            ($seen -notcontains (Get-EventKey $e))) { $stage = [string]$e.stage }
+    }
+    if (@('already_paired', 'other_purifier', 'second_address') -contains $stage) { return $stage }
+    return ""
+}
+
+# Whether Home Assistant refused a request for a wrong or missing key since we started.
+# Such a request names no purifier, and any device on the network can send one: only a hint.
+function Test-KeyRefused($st, [string[]]$seen) {
+    foreach ($e in (Get-PairEvents $st)) {
+        if ($e.PSObject.Properties['stage'] -and [string]$e.stage -eq 'window_key' -and
+            ($seen -notcontains (Get-EventKey $e))) { return $true }
+    }
+    return $false
+}
+
+function Finish-Pairing([int]$baseline, [string]$mac, [string[]]$seen) {
     Write-Host "`n[SUCCESS] Credentials sent!" -ForegroundColor Green
     Write-Host "  -> The purifier now switches off its setup Wi-Fi. Your PC normally hops back to your"
     Write-Host "     home Wi-Fi by itself; if it does not, join your home Wi-Fi again by hand."
@@ -963,13 +1320,31 @@ function Finish-Pairing([int]$baseline) {
     $deadline = [DateTime]::UtcNow.AddSeconds($ConfirmSeconds)
     $reached = $false
     $closed = $false
+    $refusal = ""
+    $keyRefused = $false
     while ($true) {
         $st = Get-PairStatus $StatusUrl
         if ($st) {
             $reached = $true
+            if (-not $keyRefused) { $keyRefused = Test-KeyRefused $st $seen }
             if ((Get-PairCount $st) -gt $baseline) {
                 Write-Host "`n[DONE] Your purifier is connected to Home Assistant." -ForegroundColor Green
-                Write-Host "       Go back to the Home Assistant screen to name it.`n"
+                Write-Host "       Go back to the Home Assistant screen to finish.`n"
+                return
+            }
+            $now = Get-PairRefusal $st $mac $seen
+            if ($now) { $refusal = $now }
+            if ($refusal -eq 'already_paired' -or $refusal -eq 'other_purifier') {
+                if ($refusal -eq 'already_paired') {
+                    Write-Host "`n[NOTE] This purifier is already paired, so Home Assistant did not pair it as a new one."
+                    Write-Host "       It is offline now. Do this right away, while it is still asking:"
+                    Write-Host "       In Home Assistant, choose Re-pair a Purifier (also under Configure) and pick this one."
+                } else {
+                    Write-Host "`n[NOTE] The pairing window in Home Assistant is open for a different purifier."
+                    Write-Host "       In Home Assistant, open Configure -> Pair a New Purifier if this one is new, or"
+                    Write-Host "       Re-pair a Purifier if it is already there."
+                }
+                Write-Host "       If its light still blinks 2 minutes after that, run this helper again.`n"
                 return
             }
             if ($st.PSObject.Properties['active'] -and $st.active -eq $false) { $closed = $true; break }
@@ -983,27 +1358,49 @@ function Finish-Pairing([int]$baseline) {
         Write-Host "       Look at the Home Assistant screen: it moves on by itself when the purifier connects."
     } elseif ($closed) {
         Write-Host "`n[NOTE] The pairing window in Home Assistant has closed before the purifier showed up."
-        Write-Host "       Open Configure -> Pair a New Purifier in Home Assistant, then run this helper again."
+        Write-Host "       In Home Assistant, open Configure -> Pair a New Purifier (or Re-pair a Purifier, if it"
+        Write-Host "       is already there), then run this helper again."
     } else {
         Write-Host "`n[NOTE] The purifier has not shown up in Home Assistant yet. Check:"
+    }
+    if ($refusal -eq 'second_address') {
+        Write-Host "  0. Home Assistant refused this purifier, because a device at another address had already asked for"
+        Write-Host "     its pairing. Close the pairing screen in Home Assistant, open it again and run this helper again."
     }
     Write-Host "  1. The purifier's Wi-Fi light is solid. If it still blinks, hold the Wi-Fi button 3 seconds and run this helper again."
     Write-Host "  2. This PC is back on your home Wi-Fi, and the Home Assistant pairing screen is still open."
     Write-Host "  3. Your router resolves $BrokerHost to Home Assistant's address.`n"
+    if ($keyRefused) {
+        Write-Host "[NOTE] Home Assistant refused a request with a wrong or missing pairing key. If that was this purifier,"
+        Write-Host "       copy the command from Home Assistant again (the key changes with every pairing window), hold"
+        Write-Host "       the purifier's Wi-Fi button again and run that command.`n"
+    }
 }
 
 Write-Host "`n=== Openix Guided Purifier Pairer (Windows) ===" -ForegroundColor Cyan
+if (($KeyRequired -and -not $WindowKey) -or
+    ($WindowKey -and ($WindowKey.Length -ne $WindowKeyLen -or $WindowKey -notmatch '\A[A-Za-z0-9]+\z'))) {
+    Write-Host "[ERROR] The key of this pairing window is missing or incomplete."
+    Write-Host "        Copy the whole command from the pairing screen in Home Assistant again and run that.`n"
+    exit 2
+}
+$keyedAuthUrl = $AuthUrl
+if ($WindowKey) { $keyedAuthUrl = "$AuthUrl/$WindowKey" }
 Write-Host "Target Home Assistant broker: $BrokerHost`:$MqttPort"
 Write-Host "Local setup endpoint:         $AuthUrl`n"
 
 # Do this first: right now the PC is still on the home Wi-Fi.
 $homeName = ""
 if ($PSBoundParameters.ContainsKey('HomeSsid')) { $homeName = $HomeSsid } else { $homeName = Get-HomeSsid }
-if ($homeName) { Write-Host "Home Wi-Fi detected: '$homeName' (offered as the default choice below)`n" }
+if ($homeName) { Write-Host "Home Wi-Fi detected: '$(Format-Printable $homeName)' (offered as the default choice below)`n" }
 $baseline = 0
+$loggedBefore = @()  # what Home Assistant had logged before we started
 if ($StatusUrl) {
     $first = Get-PairStatus $StatusUrl
-    if ($first) { $baseline = Get-PairCount $first }
+    if ($first) {
+        $baseline = Get-PairCount $first
+        $loggedBefore = @(Get-PairEvents $first | ForEach-Object { Get-EventKey $_ })
+    }
 }
 
 Write-Host "[1/5] Connecting to purifier at $SoftApHost`:$SoftApPort..."
@@ -1046,6 +1443,8 @@ try {
             $Mac = (Read-Host "      Enter the purifier MAC (e.g. 84:72:07:xx:xx:xx)").Trim()
         }
     }
+    # The handshake settled which MAC case the purifier keys with. Later replies use that
+    # key only: trying the other case again accepts garbage about once in 256 replies.
     $skey = $res1.Key
     $model = ([System.Text.Encoding]::UTF8.GetString($res1.Plain, 16, 32).Split([char]0)[0]).Trim()
     $wifiVer = ([System.Text.Encoding]::UTF8.GetString($res1.Plain, 65, 16).Split([char]0)[0]).Trim()
@@ -1056,7 +1455,7 @@ try {
     $hdr2 = Make-Header 0 2
     $ms2 = New-Object System.IO.MemoryStream
     $b2 = Pack-U16 4; $ms2.Write($b2, 0, 2)
-    foreach ($u in @($DefaultCaUrl, "", $AuthUrl, $BrokerHost)) {
+    foreach ($u in @($DefaultCaUrl, "", $keyedAuthUrl, $BrokerHost)) {
         $ub = [System.Text.Encoding]::UTF8.GetBytes($u)
         $ul = Pack-U16 $ub.Length
         $ms2.Write($ul, 0, 2)
@@ -1069,7 +1468,7 @@ try {
     $pkt2 = (Pack-U32 ($hdr2.Length + $plain2Tx.Length)) + $hdr2 + $enc2Tx
     $stream.Write($pkt2, 0, $pkt2.Length)
     $enc2Rx = Recv-Packet $stream
-    $plain2Rx = (Decrypt-Response $enc2Rx $rkey $Mac).Plain
+    $plain2Rx = Invoke-AesEcb $enc2Rx $skey $false
     if ($plain2Rx.Length -lt 1 -or $plain2Rx[0] -ne 0) {
         throw "Purifier rejected local endpoint configuration."
     }
@@ -1081,7 +1480,7 @@ try {
     $pkt3 = (Pack-U32 $hdr3.Length) + $hdr3
     $stream.Write($pkt3, 0, $pkt3.Length)
     $enc3Rx = Recv-Packet $stream
-    $plain3 = (Decrypt-Response $enc3Rx $rkey $Mac).Plain
+    $plain3 = Invoke-AesEcb $enc3Rx $skey $false
     $total = [BitConverter]::ToUInt16($plain3, 0)
     $off = 2
     $aps = @()
@@ -1115,8 +1514,8 @@ try {
             $chosen = $unique | Where-Object { $_.Ssid -ceq $Ssid } | Select-Object -First 1
         }
         if (-not $chosen) {
-            $visible = (@($unique | Select-Object -First 10) | ForEach-Object { $_.Ssid }) -join ", "
-            throw ("Wi-Fi network '$Ssid' was not found in the purifier's 2.4 GHz scan. Networks the purifier can see: $visible`n" +
+            $visible = (@($unique | Select-Object -First 10) | ForEach-Object { Format-Printable $_.Ssid }) -join ", "
+            throw ("Wi-Fi network '$(Format-Printable $Ssid)' was not found in the purifier's 2.4 GHz scan. Networks the purifier can see: $visible`n" +
                 "  -> The purifier only supports 2.4 GHz: make sure your router's 2.4 GHz band is on (not 5 GHz only).`n" +
                 "  -> Hidden network? Re-run with -Bssid <router MAC address> to send it anyway.")
         }
@@ -1135,11 +1534,11 @@ try {
             for ($idx = 0; $idx -lt $shown.Count; $idx++) {
                 $it = $shown[$idx]
                 $mark = if ($defaultItem -and $it.Ssid -ceq $defaultItem.Ssid) { "   <- your current Wi-Fi" } else { "" }
-                Write-Host ("        {0,2}) {1}  (ch {2}, {3} dBm){4}" -f ($idx + 1), $it.Ssid, $it.Channel, $it.Rssi, $mark)
+                Write-Host ("        {0,2}) {1}  (ch {2}, {3} dBm){4}" -f ($idx + 1), (Format-Printable $it.Ssid), $it.Channel, $it.Rssi, $mark)
             }
             Write-Host "         0) My network is not listed (hidden, or 5 GHz only)"
             $prompt = "`n      Enter number (0-$($shown.Count))"
-            if ($defaultItem) { $prompt += ', or press Enter to use "' + $defaultItem.Ssid + '"' }
+            if ($defaultItem) { $prompt += ', or press Enter to use "' + (Format-Printable $defaultItem.Ssid) + '"' }
             while (-not $chosen) {
                 $rawPick = (Read-Host $prompt).Trim()
                 $num = 0
@@ -1160,14 +1559,14 @@ try {
     }
 
     if (-not $Password) {
-        $sec = Read-Host "      Wi-Fi password for '$($chosen.Ssid)'" -AsSecureString
+        $sec = Read-Host "      Wi-Fi password for '$(Format-Printable $chosen.Ssid)'" -AsSecureString
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
         try { $Password = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
         finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
     }
 
     # DP0400 -> DP0401
-    Write-Host "[5/5] Sending Wi-Fi credentials for '$($chosen.Ssid)'..."
+    Write-Host "[5/5] Sending Wi-Fi credentials for '$(Format-Printable $chosen.Ssid)'..."
     $hdr4 = Make-Header 0 4
     $sb = [System.Text.Encoding]::UTF8.GetBytes($chosen.Ssid)
     $pb = [System.Text.Encoding]::UTF8.GetBytes($Password)
@@ -1176,7 +1575,7 @@ try {
     $pkt4 = (Pack-U32 ($hdr4.Length + $plain4Tx.Length)) + $hdr4 + $enc4Tx
     $stream.Write($pkt4, 0, $pkt4.Length)
     $enc4Rx = Recv-Packet $stream
-    $plain4Rx = (Decrypt-Response $enc4Rx $rkey $Mac).Plain
+    $plain4Rx = Invoke-AesEcb $enc4Rx $skey $false
     if ($plain4Rx.Length -lt 1 -or $plain4Rx[0] -ne 0) {
         throw "Purifier rejected Wi-Fi credentials."
     }
@@ -1184,14 +1583,14 @@ try {
 } catch {
     Write-Host "`n[ERROR] $($_.Exception.Message)" -ForegroundColor Red
     if ($_.Exception -is [System.IO.IOException]) {
-        Write-Host "  -> Hold the purifier's Wi-Fi button 3 seconds until it blinks, re-join 'WINIX SMART', and run this helper again."
+        Write-Host "  -> Hold the purifier's Wi-Fi button 3 seconds, even if its light already blinks, re-join 'WINIX SMART', and run this helper again."
     }
     exit 1
 } finally {
     $client.Close()
 }
 
-Finish-Pairing $baseline
+Finish-Pairing $baseline $Mac $loggedBefore
 '''
 
 
@@ -1206,6 +1605,7 @@ def render_pair_ps1(
     auth_url: str,
     mqtt_port: int,
     status_url: str = "",
+    key_required: bool = False,
 ) -> str:
     """Generate a zero-install Windows PowerShell SoftAP pairer using built-in .NET AES & TCP."""
     return (
@@ -1213,7 +1613,16 @@ def render_pair_ps1(
         .replace("@@AUTH_URL@@", _ps_single_quoted(auth_url))
         .replace("@@STATUS_URL@@", _ps_single_quoted(status_url))
         .replace("@@MQTT_PORT@@", str(int(mqtt_port)))
+        .replace("@@KEY_REQUIRED@@", "$true" if key_required else "$false")
+        .replace("@@WINDOW_KEY_LEN@@", str(int(WINDOW_KEY_LEN)))
     )
+
+
+def _status_url_for(request: web.Request) -> str:
+    """The status address a served helper gets: none when it was asked for as hashed."""
+    if PINNED_QUERY in request.query:
+        return ""
+    return f"{request.scheme}://{request.host}{PAIR_STATUS_PATH}"
 
 
 class OpenixPairPs1View(HomeAssistantView):
@@ -1234,7 +1643,7 @@ class OpenixPairPs1View(HomeAssistantView):
             )
         if not hub.pairing_active:
             return web.Response(
-                text="# Openix pairing window is closed. Open Settings -> Integrations -> Openix -> Configure -> Pair a New Purifier first.\n",
+                text="# Openix pairing window is closed. Open Settings -> Integrations -> Openix -> Configure -> Pair a New Purifier (or Re-pair a Purifier) first.\n",
                 status=403,
                 content_type="text/plain",
             )
@@ -1242,7 +1651,8 @@ class OpenixPairPs1View(HomeAssistantView):
             broker_host=hub.cert_store.broker_host,
             auth_url=hub.auth_url,
             mqtt_port=hub.mqtt_port,
-            status_url=f"{request.scheme}://{request.host}{PAIR_STATUS_PATH}",
+            status_url=_status_url_for(request),
+            key_required=hub.window_key is not None,
         )
         return web.Response(
             text=script,
@@ -1269,7 +1679,7 @@ class OpenixPairScriptView(HomeAssistantView):
             )
         if not hub.pairing_active:
             return web.Response(
-                text="# Openix pairing window is closed. Open Settings -> Integrations -> Openix -> Configure -> Pair a New Purifier first.\n",
+                text="# Openix pairing window is closed. Open Settings -> Integrations -> Openix -> Configure -> Pair a New Purifier (or Re-pair a Purifier) first.\n",
                 status=403,
                 content_type="text/plain",
             )
@@ -1277,7 +1687,8 @@ class OpenixPairScriptView(HomeAssistantView):
             broker_host=hub.cert_store.broker_host,
             auth_url=hub.auth_url,
             mqtt_port=hub.mqtt_port,
-            status_url=f"{request.scheme}://{request.host}{PAIR_STATUS_PATH}",
+            status_url=_status_url_for(request),
+            key_required=hub.window_key is not None,
         )
         return web.Response(
             text=script,
@@ -1287,7 +1698,12 @@ class OpenixPairScriptView(HomeAssistantView):
 
 
 class OpenixPairStatusView(HomeAssistantView):
-    """Returns live non-secret pairing status and timeline for the guided web wizard."""
+    """Returns live pairing status and timeline for the guided web page.
+
+    Unauthenticated (the page is opened on whatever device is handy), so it returns only
+    counts, stages, redacted log lines and the last two octets of a purifier's MAC (its helper
+    looks for its own) - never device ids, full MACs or LAN addresses.
+    """
 
     url = PAIR_STATUS_PATH
     name = "openix:pair_status"
@@ -1314,8 +1730,9 @@ class OpenixPairStatusView(HomeAssistantView):
                     {
                         "time": e["time"],
                         "level": e["level"],
-                        "message": e["message"],
+                        "message": redact_pairing_text(str(e["message"])),
                         "stage": (e.get("meta") or {}).get("stage", ""),
+                        "mac_tail": mac_tail(str((e.get("meta") or {}).get("mac", ""))),
                     }
                     for e in snap["events"]
                 ],
@@ -1338,14 +1755,55 @@ class OpenixPairPageView(HomeAssistantView):
             return web.Response(text="Openix integration is not running.", status=503)
         if not hub.pairing_active:
             return web.Response(
-                text="Openix pairing window is closed. In Home Assistant, go to Settings -> Devices & Services -> Openix -> Configure -> Pair a New Purifier to open a temporary pairing window.",
+                text="Openix pairing window is closed. In Home Assistant, go to Settings -> Devices & Services -> Openix -> Configure -> Pair a New Purifier (or Re-pair a Purifier) to open a temporary pairing window.",
                 status=403,
                 content_type="text/plain",
             )
 
         # Use the address the visitor reached us on, so the copy-paste commands work on their LAN.
+        if not is_safe_host(request.host):
+            return web.Response(
+                text="Openix cannot build the pairing commands from the address this page was opened with. "
+                "Open Home Assistant by its usual address (for example http://homeassistant.local:8123) "
+                "and go to /openix/pair again.",
+                status=400,
+                content_type="text/plain",
+                headers=_NO_STORE,
+            )
         ha_base = f"{request.scheme}://{request.host}"
-        mac_cmd, win_cmd = pair_commands(ha_base)
+        # Whether a key is needed is no secret; the key itself is never sent from here
+        key_required = bool(hub.get_pairing_snapshot().get("window_key_required"))
+        digests = (
+            helper_digests(
+                broker_host=hub.cert_store.broker_host,
+                auth_url=hub.auth_url,
+                mqtt_port=hub.mqtt_port,
+                key_required=key_required,
+            )
+            if hub.cert_store.broker_host
+            else None
+        )
+        mac_cmd, win_cmd = pair_commands(
+            ha_base, _KEY_PLACEHOLDER if key_required else None, digests
+        )
+        # Over plain http (Home Assistant's LAN default) this page travels unencrypted. The commands
+        # carry the hash of the script they download, but they arrive with the page, so integrity
+        # cannot be fixed in-band; pairing must still work there, so say so. Over https the server
+        # cannot tell whether the browser trusted the certificate (self-signed is common), and the
+        # commands skip the check themselves, so a calmer note says what the browser's warning meant.
+        http_warning = (
+            '<div id="https-note" class="notice"><strong>Certificate warning?</strong> '
+            "If your browser warned about this page's certificate and you continued, that warning was "
+            "the only check of this page and of the commands on it, which normally do not check the certificate "
+            "themselves. Use them only on a network you trust.</div>"
+            if request.scheme == "https"
+            else '<div id="http-warning" class="warning"><strong>Unencrypted connection.</strong> '
+            "This page was opened over plain http, so it and the commands below arrived over an "
+            "unencrypted connection. The commands check the pairing script they download, but anyone "
+            "on the same network could have altered this page, and with it the commands, before a "
+            "script asks for your Wi-Fi password. Use them only on a network you trust, or open Home "
+            "Assistant by its https address and come back to this page.</div>"
+        )
         broker_host = html.escape(hub.cert_store.broker_host or "(not configured)")
         mqtt_port = hub.mqtt_port
         auth_url = html.escape(hub.auth_url)
@@ -1372,6 +1830,7 @@ class OpenixPairPageView(HomeAssistantView):
          background: var(--bg); color: var(--text); line-height: 1.5; padding: 24px 16px; }}
   .wrap {{ max-width: 720px; margin: 0 auto; }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; margin-bottom: 16px; }}
+  .warning {{ background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.45); border-radius: 12px; padding: 12px 14px; font-size: 13.5px; margin: 12px 0; }}
   .notice {{ background: rgba(56,189,248,0.10); border: 1px solid rgba(56,189,248,0.28); border-radius: 12px; padding: 12px 14px; font-size: 13.5px; margin-top: 12px; }}
   h1 {{ margin: 0 0 6px; font-size: 22px; }}
   h2 {{ margin: 0 0 8px; font-size: 16px; }}
@@ -1413,13 +1872,17 @@ class OpenixPairPageView(HomeAssistantView):
   <div class="card">
     <h2>1. Copy one command and paste it into a terminal</h2>
     <p class="sub">Do this while your computer is still on your home Wi-Fi. The command waits for you, so you can switch Wi-Fi after it starts.</p>
+    <div id="key-missing" class="warning" style="display:none"><strong>This page was opened without the key of the pairing window.</strong> Please copy the command from the pairing screen in Home Assistant, or open the link shown there.</div>
+    {http_warning}
+    <div id="commands">
     <div class="cmd-head"><strong>Mac or Linux (Terminal)</strong><button class="copy" type="button" onclick="copyCmd('cmd-mac', this)">Copy</button></div>
     <pre id="cmd-mac">{html.escape(mac_cmd)}</pre>
     <div class="cmd-head"><strong>Windows (PowerShell)</strong><button class="copy" type="button" onclick="copyCmd('cmd-win', this)">Copy</button></div>
     <pre id="cmd-win">{html.escape(win_cmd)}</pre>
+    </div>
     <h2>2. Follow what the command says</h2>
     <ol>
-      <li>Hold the purifier's <strong>Wi-Fi</strong> button for 3 seconds, until its light blinks.</li>
+      <li>Hold the purifier's <strong>Wi-Fi</strong> button for 3 seconds, even if its light already blinks.</li>
       <li>On your computer, join the Wi-Fi network whose name starts with <code>WINIX SMART</code>.</li>
       <li>Pick your home Wi-Fi (press Enter if it is the one offered) and type its password.</li>
     </ol>
@@ -1429,14 +1892,15 @@ class OpenixPairPageView(HomeAssistantView):
     <h2>Progress</h2>
     <div id="c-cert" class="check">The purifier asked Home Assistant for its certificate</div>
     <div id="c-conn" class="check">The purifier is connected</div>
-    <p id="done-note" class="sub" style="display:none">All done. Go back to Home Assistant to name your purifier.</p>
+    <p id="refused-note" class="sub" style="display:none">A purifier that is already paired asked for a new pairing and was refused. If you just ran the helper for it, it is offline now: choose <strong>Re-pair a Purifier</strong> in Home Assistant (also under Configure) right away. If its light still blinks after 2 minutes, run the helper again.</p>
+    <p id="done-note" class="sub" style="display:none">All done. Go back to Home Assistant to finish.</p>
     <div id="devices" class="meta"></div>
   </div>
 
   <div class="card">
     <h2>Stuck?</h2>
     <ul>
-      <li>No blinking light: hold the purifier's Wi-Fi button for 3 seconds.</li>
+      <li>No <code>WINIX SMART</code> network: hold the purifier's Wi-Fi button for 3 seconds, even if its light already blinks.</li>
       <li>The command cannot find the purifier: join the <code>WINIX SMART</code> network first, and turn off any VPN.</li>
       <li>The light keeps blinking after the command says done: check that your router points <code>{broker_host}</code> at Home Assistant.</li>
     </ul>
@@ -1445,6 +1909,22 @@ class OpenixPairPageView(HomeAssistantView):
   </div>
 </div>
 <script>
+// The link in Home Assistant carries the key after #, which browsers do not send to the server.
+// Only letters and digits: the command is pasted into a shell.
+const keyRequired = {"true" if key_required else "false"};
+if (keyRequired) {{
+  const found = /^#([A-Za-z0-9]{{{WINDOW_KEY_LEN}}})$/.exec(location.hash);
+  if (found) {{
+    for (const id of ["cmd-mac", "cmd-win"]) {{
+      const el = document.getElementById(id);
+      el.textContent = el.textContent.replace("{_KEY_PLACEHOLDER}", found[1]);
+    }}
+  }} else {{
+    document.getElementById("commands").style.display = "none";
+    document.getElementById("key-missing").style.display = "block";
+  }}
+  addEventListener("hashchange", () => location.reload());
+}}
 function fallbackCopy(text, done) {{
   const ta = document.createElement("textarea");
   ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
@@ -1475,7 +1955,7 @@ async function poll() {{
       txt.textContent = `Pairing window open (${{d.remaining_s}}s left)`;
     }} else {{
       pill.className = "pill idle";
-      txt.textContent = "Pairing window closed. In Home Assistant, open Openix, choose Configure, then Pair a new purifier.";
+      txt.textContent = "Pairing window closed. In Home Assistant, open Openix, choose Configure, then Pair a new purifier or Re-pair a purifier.";
     }}
     const events = d.events || [];
     const stages = new Set(events.map(e => e.stage));
@@ -1483,6 +1963,8 @@ async function poll() {{
     setCheck("c-cert", paired || stages.has("cert_issued") || stages.has("token"));
     setCheck("c-conn", paired || stages.has("mqtt_connected"));
     document.getElementById("done-note").style.display = paired ? "block" : "none";
+    const refused = !paired && stages.has("already_paired");
+    document.getElementById("refused-note").style.display = refused ? "block" : "none";
     const log = document.getElementById("log");
     if (events.length) {{
       log.textContent = "";

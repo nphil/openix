@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
 from custom_components.openix import async_remove_config_entry_device
+from custom_components.openix.const import STATE_STORAGE_KEY
 from custom_components.openix.runtime import get_loaded_hub
 
 from conftest import async_setup_openix
@@ -157,7 +158,7 @@ async def test_power_outage_restore_does_nothing_when_switched_off(
     assert _state(hass, fan_id) == "off"
 
 
-async def test_device_removal_is_refused_while_connected_and_it_returns_when_it_reconnects(
+async def test_a_deleted_purifier_returns_only_when_paired_again(
     hass: HomeAssistant, config_entry, hub, online, entities
 ) -> None:
     purifier: FakePurifier = await online(A02="1", A03="02", A04="03")
@@ -165,10 +166,6 @@ async def test_device_removal_is_refused_while_connected_and_it_returns_when_it_
     (device,) = dr.async_entries_for_config_entry(registry, config_entry.entry_id)
     fan_id = entities.id("fan", "fan")
     connected_id = entities.id("binary_sensor", "connected")
-
-    assert await async_remove_config_entry_device(hass, config_entry, device) is False
-    assert DEVICE_ID in hub.devices
-    assert _state(hass, fan_id) == "on"
 
     await purifier.drop()
     await wait_for(lambda: _state(hass, connected_id) == "off")
@@ -180,8 +177,21 @@ async def test_device_removal_is_refused_while_connected_and_it_returns_when_it_
     assert hass.states.get(fan_id) is None
     assert hass.states.get(connected_id) is None
 
+    # Its old certificate no longer brings it back, not even while a pairing window is open
+    for window_open in (False, True):
+        if window_open:
+            await hub.async_start_pairing()
+        await purifier.connect(announce=False)
+        await wait_for(lambda: not purifier.connected, message="broker refused the old certificate")
+        await hass.async_block_till_done()
+        assert DEVICE_ID not in hub.devices
+        assert dr.async_entries_for_config_entry(registry, config_entry.entry_id) == []
+
+    # Paired again (a fresh certificate issued in this window), it returns
+    await purifier.provision(hub.auth_port)
     await purifier.connect()
     await purifier.report()
+    await hub.async_stop_pairing()
     await wait_for(
         lambda: (state := hass.states.get(fan_id)) is not None and state.state == "on",
         message="fan back after the purifier reconnected",
@@ -190,6 +200,28 @@ async def test_device_removal_is_refused_while_connected_and_it_returns_when_it_
     assert hass.states.get(fan_id).attributes["percentage"] == 75
     assert _state(hass, connected_id) == "on"
     assert len(dr.async_entries_for_config_entry(registry, config_entry.entry_id)) == 1
+
+
+async def test_removing_a_connected_purifier_closes_its_session_and_it_cannot_return(
+    hass: HomeAssistant, hass_storage, config_entry, hub, online
+) -> None:
+    purifier: FakePurifier = await online(A02="1", A03="02", A04="03")
+    registry = dr.async_get(hass)
+    (device,) = dr.async_entries_for_config_entry(registry, config_entry.entry_id)
+
+    assert await async_remove_config_entry_device(hass, config_entry, device) is True
+    registry.async_remove_device(device.id)
+    await wait_for(lambda: not purifier.connected, message="session closed")
+
+    # The real unit keeps retrying with its certificate
+    await purifier.connect(announce=False)
+    await wait_for(lambda: not purifier.connected, message="old certificate refused")
+    await hass.async_block_till_done()
+    assert DEVICE_ID not in hub.devices
+    assert dr.async_entries_for_config_entry(registry, config_entry.entry_id) == []
+    assert hass_storage[STATE_STORAGE_KEY]["data"]["devices"] == {}
+    # Nothing keeps working for a purifier that is gone
+    assert DEVICE_ID not in hub._grace_timers and DEVICE_ID not in hub._saved_sigs
 
 
 async def test_unloading_with_a_connected_purifier_is_quick_and_leaves_nothing_behind(

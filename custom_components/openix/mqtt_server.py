@@ -7,22 +7,25 @@ Supports multiple C545 units simultaneously with:
 - TCP_NODELAY + serialized per-device QoS 1 A211 command queue for ~100 ms round-trip
 - Per-purifier operations whose intermediate A210 reports are coalesced into one update
 - Listener restart on certificate renewal (new TLS context is built before the old one stops)
+- Caps on open connections and unfinished TLS handshakes, overall and per source address
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 import contextlib
 from dataclasses import dataclass, field
+import functools
 import json
 import logging
+import re
 import socket
 import ssl
 import time
-from typing import Any
+from typing import Any, NoReturn, cast
 
-from .certs import OpenixCertStore
+from .certs import OpenixCertStore, certificate_fingerprint
 from .const import (
     ATTR_CHILD_LOCK,
     ATTR_DISPLAY_BRIGHTNESS,
@@ -72,17 +75,43 @@ from .protocol import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# A purifier id ends up in MQTT topics, HA unique ids, registry identifiers and dispatcher
+# signal names, so only a conservative shape is accepted: ASCII letters/digits first, then
+# letters, digits and `_ . : -`, at most 64 characters. That covers the hex-MAC-plus-suffix
+# shape the tests model (`AABBCC112233_edge`) with room to spare, and keeps MQTT wildcards,
+# topic separators, whitespace, control and non-ASCII characters out.
+DEVICE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+
+# The model id comes from the same client (MQTT topic or report) and is logged, saved and
+# shown as the device model and name, so it is held to the same kind of shape: an ASCII
+# token of at most 32 characters. Seen on hardware: `C545`, `C710_US`.
+# Checked 2026-12-21 against the Winix cloud model catalogue captured in iprak/winix
+# (`data/model_info.json`): all 59 `modelId` values match, the longest is `TOWERXQ_WA`
+# (10 characters), and every one is capitals, digits and `_`. The neighbouring fields do
+# not all match (`modelGroupId` has `ZERO+` and a Korean name, `modelName` has spaces, `/`
+# and `*`), so loosen this before ever reading one of those instead. See docs/research.md.
+MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
+
+
+def _valid_model_id(model_id: object) -> bool:
+    return isinstance(model_id, str) and MODEL_ID_RE.fullmatch(model_id) is not None
+
 
 class OpenixCommandError(Exception):
-    """A purifier command could not be delivered or was not confirmed by the purifier.
+    """A purifier command was not valid, could not be delivered or was not confirmed.
 
-    `reason` is machine readable (`offline`, `not_confirmed` or `unknown_device`) so the
-    Home Assistant layer can show a translated message; `str(err)` stays plain English.
+    `reason` is machine readable (`offline`, `not_confirmed`, `unknown_device`,
+    `unsupported_brightness` or `unsupported_speed`) so the Home Assistant layer can show a
+    translated message; `str(err)` stays plain English.
     """
 
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
         self.reason = reason
+
+
+class _BindRefused(Exception):
+    """A session asked to speak for a purifier its client certificate does not belong to."""
 
 
 @dataclass
@@ -239,12 +268,28 @@ def _extract_peer_cn(ssl_obj: Any) -> str:
     return ""
 
 
+def _extract_peer_fingerprint(ssl_obj: Any) -> str:
+    """Fingerprint of the client certificate, or "" when it cannot be read."""
+    if ssl_obj is None:
+        return ""
+    try:
+        der = ssl_obj.getpeercert(binary_form=True)
+    except Exception:  # noqa: BLE001
+        return ""
+    return certificate_fingerprint(der) if isinstance(der, bytes) and der else ""
+
+
 def _mac_from_cn(cn: str) -> str:
     if cn.lower().startswith("openix-") and len(cn) == 19:
         raw = cn[7:].upper()
         if all(ch in "0123456789ABCDEF" for ch in raw):
             return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
     return ""
+
+
+def _bare_mac(value: str) -> str:
+    """Upper-case hex digits only, so `AA:BB:..`, `aa:bb:..` and `aabb..` compare equal."""
+    return "".join(ch for ch in value.upper() if ch in "0123456789ABCDEF")
 
 
 def _configure_client_socket(raw_sock: Any) -> None:
@@ -268,6 +313,171 @@ def _configure_client_socket(raw_sock: Any) -> None:
             pass
 
 
+@dataclass(frozen=True)
+class ListenerLimits:
+    """How much of a TLS listener may be in use at once, overall and by one source address."""
+
+    connections: int
+    connections_per_host: int
+    handshakes: int
+    handshakes_per_host: int
+
+
+# Sizing (2026-12-21). A purifier needs about 14.5 s for its handshake and may use up to 45 s, so
+# after a power cut every unit in the house is handshaking at the same time, and a unit that gave
+# up and retried can briefly hold two slots. A household has a handful of units, but they can all
+# arrive from one address (a masquerading router between VLANs, a container bridge), so the
+# per-address handshake cap alone has to fit all of them: 16 is eight units with a stale attempt
+# each. The overall cap is twice that, so one misbehaving host can never use the whole budget.
+# Connections are twice the handshakes: a client without a valid certificate never gets past the
+# handshake, so half of the connection budget stays free for real sessions and for purifiers that
+# reconnect while strangers hold every handshake slot (see `handshake_proves_host`).
+# Cost ceiling: asyncio allocates a 256 KiB read buffer per TLS connection (measured on Python
+# 3.14.3: `SSLProtocol.max_size`), so 64 connections are about 16 MiB.
+BROKER_LIMITS = ListenerLimits(
+    connections=64, connections_per_host=32, handshakes=32, handshakes_per_host=16
+)
+
+# A flood of refused connections must not become a flood of log lines
+REFUSAL_LOG_INTERVAL_S = 60.0
+
+# A session must bind a purifier this soon after its CONNACK, or it is closed. Any holder of a
+# device certificate gets this far, and PINGREQs alone would keep it open, holding a slot of
+# `BROKER_LIMITS` without ever being checked. A real purifier subscribes about 0.1 s after
+# connecting, so this leaves ample room for a slow network.
+UNBOUND_SESSION_TIMEOUT_S = 30.0
+
+
+@dataclass(eq=False)
+class _Slot:
+    host: str
+    handshaking: bool = True
+
+
+class TlsGate:
+    """Admits plain TCP connections within `ListenerLimits` and only then starts TLS on them.
+
+    `asyncio.start_server(ssl=...)` tells the application about a connection only once its
+    handshake has succeeded, so pending handshakes can be neither counted nor refused there.
+    The listeners therefore accept plain TCP and hand every connection to `accept`, which
+    refuses it before any TLS work is done or upgrades it with the listener's TLS context.
+    The connection handler never sees a connection whose handshake did not complete.
+
+    With `handshake_proves_host` (the listener demands a client certificate), an address that
+    completed a handshake is exempt from the overall handshake cap from then on. Without that,
+    one device using two addresses could hold every slot and keep a purifier from reconnecting.
+    Its own per-address caps and the overall connection cap still apply.
+    """
+
+    def __init__(
+        self,
+        limits: ListenerLimits,
+        warn: Callable[[str], None],
+        *,
+        handshake_proves_host: bool = False,
+    ) -> None:
+        self._limits = limits
+        self._warn = warn
+        self._handshake_proves_host = handshake_proves_host
+        self._proven_hosts: dict[str, None] = {}  # insertion ordered, latest last
+        self._slots: set[_Slot] = set()
+        self._refused = 0  # since the last log line
+        self._last_warning: float | None = None
+
+    def _refusal(self, host: str) -> str | None:
+        """Why a new connection from `host` may not come in now, or None when it may."""
+        limits = self._limits
+        same_host = [slot for slot in self._slots if slot.host == host]
+        if len(same_host) >= limits.connections_per_host:
+            return "too many open connections from this address"
+        if sum(slot.handshaking for slot in same_host) >= limits.handshakes_per_host:
+            return "too many unfinished TLS handshakes from this address"
+        if len(self._slots) >= limits.connections:
+            return "too many open connections"
+        if (
+            host not in self._proven_hosts
+            and sum(slot.handshaking for slot in self._slots) >= limits.handshakes
+        ):
+            return "too many unfinished TLS handshakes"
+        return None
+
+    def _remember(self, host: str) -> None:
+        self._proven_hosts.pop(host, None)
+        self._proven_hosts[host] = None
+        if len(self._proven_hosts) > self._limits.connections:
+            del self._proven_hosts[next(iter(self._proven_hosts))]
+
+    def _report(self, host: str, refusal: str) -> None:
+        self._refused += 1
+        now = time.monotonic()
+        if self._last_warning is not None and now - self._last_warning < REFUSAL_LOG_INTERVAL_S:
+            return
+        self._warn(
+            f"Refused {self._refused} connection(s) since the last such message, "
+            f"most recently from {host}: {refusal}"
+        )
+        self._refused = 0
+        self._last_warning = now
+
+    def accept(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        ssl_ctx: ssl.SSLContext,
+        handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+        handshake_timeout_s: float,
+        shutdown_timeout_s: float | None = None,
+    ) -> asyncio.Task[None] | None:
+        """Refuse the connection (None) or return the task that does its handshake and session.
+
+        Must be called straight from the `start_server` callback, not from a task: the
+        connection is not being read yet at that point, and it has to stay that way until TLS
+        is in place. The client speaks first, and a ClientHello that ends up in the plaintext
+        reader is lost to the handshake.
+        """
+        transport = cast(asyncio.Transport, writer.transport)
+        peer = writer.get_extra_info("peername")
+        host = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+        refusal = self._refusal(host)
+        if refusal is not None:
+            transport.abort()
+            self._report(host, refusal)
+            return None
+        transport.pause_reading()
+
+        slot = _Slot(host)
+        self._slots.add(slot)
+
+        async def serve() -> None:
+            try:
+                await writer.start_tls(
+                    ssl_ctx,
+                    ssl_handshake_timeout=handshake_timeout_s,
+                    ssl_shutdown_timeout=shutdown_timeout_s,
+                )
+            except Exception as err:  # noqa: BLE001
+                # Port scans, wrong certificates and timeouts all end here
+                _LOGGER.debug("TLS handshake with %s failed: %.200r", host, err)
+                transport.abort()
+                return
+            slot.handshaking = False
+            if self._handshake_proves_host:
+                self._remember(host)
+            await handler(reader, writer)
+
+        def ended(task: asyncio.Task[None]) -> None:
+            # A callback, not a `finally` in `serve`: a task cancelled before its first step
+            # never runs any of its own code, and would keep its slot and socket for good.
+            self._slots.discard(slot)
+            if task.cancelled():
+                transport.abort()
+
+        task = asyncio.create_task(serve())
+        task.add_done_callback(ended)
+        return task
+
+
 class OpenixMqttServer:
     """Pure-Python multi-device TLS 1.2 mTLS MQTT 3.1.1 broker."""
 
@@ -282,6 +492,10 @@ class OpenixMqttServer:
         on_device_update: Callable[[OpenixDevice], None] | None = None,
         on_pairing_device_connected: Callable[[OpenixDevice], None] | None = None,
         on_power_outage_boot: Callable[[OpenixDevice, PowerOutageSnapshot], None] | None = None,
+        allow_new_device: Callable[[str], bool] | None = None,
+        on_certificate_bound: Callable[[str, str, str], None] | None = None,
+        check_certificate: Callable[[str, str, str], str | None] | None = None,
+        on_certificate_refused: Callable[[OpenixDevice], None] | None = None,
     ) -> None:
         self._certs = cert_store
         self.bind_host = bind_host
@@ -291,9 +505,29 @@ class OpenixMqttServer:
         self._on_device_update = on_device_update
         self._on_pairing_device_connected = on_pairing_device_connected
         self._on_power_outage_boot = on_power_outage_boot
+        # Asked with the certificate's MAC when an unknown purifier id tries to bind; None
+        # allows it (standalone use). Home Assistant allows it only for a certificate issued
+        # in the pairing window that is open right now.
+        self._allow_new_device = allow_new_device
+        # Told (device id, certificate MAC, certificate fingerprint) for every authorized bind,
+        # before the purifier is announced as new or updated
+        self._on_certificate_bound = on_certificate_bound
+        # Asked with the same three values (the fingerprint is "" when the certificate cannot be
+        # read) for a bind that is otherwise fine: why it is refused, or None. A MAC in a
+        # certificate says who it was issued for, not that it is the one the purifier holds now.
+        self._check_certificate = check_certificate
+        # Told which known purifier somebody was refused for by that check
+        self._on_certificate_refused = on_certificate_refused
+        # Refusals already logged as a warning: (certificate CN, reason, known purifier or "")
+        self._warned_refusals: set[tuple[str, str, str]] = set()
         self.devices: dict[str, OpenixDevice] = {}
         self._server: asyncio.AbstractServer | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._gate = TlsGate(
+            BROKER_LIMITS,
+            lambda message: _LOGGER.warning("Openix MQTT broker: %s", message),
+            handshake_proves_host=True,  # strict mTLS: only our own Device CA gets this far
+        )
         self.command_timeout_s = DEFAULT_COMMAND_TIMEOUT_S
 
     @property
@@ -312,6 +546,9 @@ class OpenixMqttServer:
         restore_after_power_loss: bool | None = None,
     ) -> OpenixDevice:
         """Pre-register a known purifier from storage / HA device registry on startup."""
+        if not _valid_model_id(model_id):
+            # Saved before the model id was checked, or edited by hand in the device registry
+            model_id = None
         dev = self.devices.get(device_id)
         if dev is None:
             dev = OpenixDevice(
@@ -339,6 +576,22 @@ class OpenixMqttServer:
             dev.state.mcu_version = mcu_version
         return dev
 
+    async def async_remove_device(self, device_id: str) -> None:
+        """Forget a purifier and close its session, if it has one.
+
+        The record goes before the socket is closed. The session then ends without publishing
+        anything, so nothing is set up again for a purifier that no longer exists. Whether it
+        may come back is up to `allow_new_device`.
+        """
+        dev = self.devices.pop(device_id, None)
+        if dev is None:
+            return
+        writer, dev.writer = dev.writer, None
+        dev.connected = False
+        self._fail_pending(dev)
+        if writer is not None:
+            await self._close_writer(writer)
+
     async def async_start(self) -> None:
         """Start the TLS 1.2 mTLS MQTT listener."""
         if self._server is not None:
@@ -348,13 +601,11 @@ class OpenixMqttServer:
         )
 
     async def _async_listen(self, ssl_ctx: ssl.SSLContext) -> None:
+        # Plain TCP here on purpose: `TlsGate` starts TLS on every connection it lets in
         self._server = await asyncio.start_server(
-            self._client_connected,
+            functools.partial(self._client_connected, ssl_ctx),
             host=self.bind_host,
             port=self.port,
-            ssl=ssl_ctx,
-            ssl_handshake_timeout=DEFAULT_HANDSHAKE_TIMEOUT_S,
-            ssl_shutdown_timeout=SOCKET_CLOSE_TIMEOUT_S,
             reuse_address=True,
         )
         _LOGGER.info(
@@ -409,11 +660,22 @@ class OpenixMqttServer:
                 pass
 
     def _client_connected(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self,
+        ssl_ctx: ssl.SSLContext,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
     ) -> None:
-        task = asyncio.create_task(self._handle_client(reader, writer))
-        self._active_tasks.add(task)
-        task.add_done_callback(self._active_tasks.discard)
+        task = self._gate.accept(
+            reader,
+            writer,
+            ssl_ctx=ssl_ctx,
+            handler=self._handle_client,
+            handshake_timeout_s=DEFAULT_HANDSHAKE_TIMEOUT_S,
+            shutdown_timeout_s=SOCKET_CLOSE_TIMEOUT_S,
+        )
+        if task is not None:
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -426,9 +688,10 @@ class OpenixMqttServer:
         ssl_obj = writer.get_extra_info("ssl_object")
         client_cn = _extract_peer_cn(ssl_obj)
         mac_hint = _mac_from_cn(client_cn)
+        cert_fingerprint = _extract_peer_fingerprint(ssl_obj)
 
         _LOGGER.debug(
-            "Accepted mTLS connection from %s (client_cn=%s)", peer_ip, client_cn or "<none>"
+            "Accepted mTLS connection from %s (client_cn=%r)", peer_ip, client_cn[:80]
         )
 
         bound_device: OpenixDevice | None = None
@@ -449,10 +712,32 @@ class OpenixMqttServer:
                 idle_timeout = min(MAX_CLIENT_IDLE_TIMEOUT_S, max(90.0, keepalive * 2.5))
             writer.write(build_mqtt_connack(0))
             await writer.drain()
+            bind_deadline = asyncio.get_running_loop().time() + UNBOUND_SESSION_TIMEOUT_S
 
             while True:
-                pkt = await read_mqtt_packet(reader, timeout_s=idle_timeout)
+                try:
+                    async with asyncio.timeout_at(bind_deadline if bound_device is None else None):
+                        pkt = await read_mqtt_packet(reader, timeout_s=idle_timeout)
+                except TimeoutError:
+                    if bound_device is not None or asyncio.get_running_loop().time() < bind_deadline:
+                        raise  # the ordinary idle timeout
+                    reason = "no purifier bound in time"
+                    # Debug only: whoever does this can repeat it at will
+                    _LOGGER.debug(
+                        "Closing %s: no purifier bound within %.0f s of connecting",
+                        peer_ip,
+                        UNBOUND_SESSION_TIMEOUT_S,
+                    )
+                    break
                 if pkt is None:
+                    break
+                if bound_device is not None and (
+                    self.devices.get(bound_device.device_id) is not bound_device
+                    or bound_device.writer is not writer
+                ):
+                    # Removed meanwhile, or superseded by a newer session of the purifier (whose
+                    # close of this socket takes a while): packets already received must not be
+                    # applied over what the newer session reports
                     break
                 pkt_type, flags, body = pkt
 
@@ -486,27 +771,44 @@ class OpenixMqttServer:
                 if pkt_type == MQTT_SUBSCRIBE:
                     pid, topics = parse_mqtt_subscribe(body)
                     return_codes: list[int] = []
+                    refused = False
                     for topic, qos in topics:
                         m = CONTROL_TOPIC_RE.match(topic)
-                        if m:
+                        if m and refused:
+                            # After a refusal nothing else in this packet may bind
+                            return_codes.append(0x80)
+                        elif m:
                             group_id, model_id, dev_id = m.group(1), m.group(2), m.group(3)
+                            try:
+                                bound_device = self._bind_device(
+                                    device_id=dev_id,
+                                    device_group=group_id,
+                                    model_id=model_id,
+                                    control_topic=topic,
+                                    writer=writer,
+                                    peer_ip=peer_ip,
+                                    client_cn=client_cn,
+                                    mac_hint=mac_hint,
+                                    cert_fingerprint=cert_fingerprint,
+                                    bound_device=bound_device,
+                                )
+                            except _BindRefused as err:
+                                refused = True
+                                reason = f"refused: {err}"
+                                return_codes.append(0x80)
+                                continue
                             control_topic = topic
-                            bound_device = self._bind_device(
-                                device_id=dev_id,
-                                device_group=group_id,
-                                model_id=model_id,
-                                control_topic=topic,
-                                writer=writer,
-                                peer_ip=peer_ip,
-                                client_cn=client_cn,
-                                mac_hint=mac_hint,
-                            )
                             return_codes.append(min(qos, 1))
                         else:
-                            _LOGGER.warning("Rejected unexpected MQTT subscribe topic: %s", topic)
+                            _LOGGER.warning(
+                                "Rejected unexpected MQTT subscribe topic: %r", topic[:80]
+                            )
                             return_codes.append(0x80)
                     writer.write(build_mqtt_suback(pid, return_codes))
                     await writer.drain()
+                    if refused:
+                        # Never leave an unauthorized mTLS session open
+                        break
                     continue
 
                 if pkt_type == MQTT_PUBLISH:
@@ -518,16 +820,21 @@ class OpenixMqttServer:
                         writer.write(build_mqtt_pubrec(pid))
                         await writer.drain()
 
-                    bound_device = self._handle_publish(
-                        topic=topic,
-                        payload=payload,
-                        bound_device=bound_device,
-                        control_topic=control_topic,
-                        writer=writer,
-                        peer_ip=peer_ip,
-                        client_cn=client_cn,
-                        mac_hint=mac_hint,
-                    )
+                    try:
+                        bound_device = self._handle_publish(
+                            topic=topic,
+                            payload=payload,
+                            bound_device=bound_device,
+                            control_topic=control_topic,
+                            writer=writer,
+                            peer_ip=peer_ip,
+                            client_cn=client_cn,
+                            mac_hint=mac_hint,
+                            cert_fingerprint=cert_fingerprint,
+                        )
+                    except _BindRefused as err:
+                        reason = f"refused: {err}"
+                        break
                     continue
 
         except asyncio.TimeoutError:
@@ -575,10 +882,72 @@ class OpenixMqttServer:
                 self._notify(lost)
             await self._close_writer(writer)
 
+    def _bind_refusal(
+        self, device_id: str, mac_hint: str, bound_device: OpenixDevice | None
+    ) -> str | None:
+        """Why this session may not speak for `device_id`, or None when it may.
+
+        The client certificate CN names exactly one purifier (`certs.mint_purifier_credentials`),
+        and the MAC it carries is what the broker remembers per purifier (`mac_hint`, persisted
+        by the hub). Without this check any holder of any Local Device CA certificate could take
+        over another purifier's id or create purifiers at will.
+        """
+        if bound_device is not None and bound_device.device_id != device_id:
+            return "session is already bound to another purifier"
+        if not mac_hint:
+            return "client certificate does not name a purifier"
+        dev = self.devices.get(device_id)
+        if dev is None:
+            if self._allow_new_device is not None and not self._allow_new_device(mac_hint):
+                return "unknown purifier without a certificate issued in the current pairing window"
+            return None
+        if dev.mac_hint:
+            if _bare_mac(dev.mac_hint) != _bare_mac(mac_hint):
+                return "client certificate belongs to another purifier"
+            return None
+        # A known purifier without a stored MAC (saved before MACs were recorded) adopts this
+        # one: trust on first use. The hub persists it because `mac_hint` is in its save
+        # signature. Never at the expense of a live session: that one may be the real purifier.
+        if dev.connected:
+            return "purifier is connected and has no stored MAC to compare against"
+        # Nor for a MAC that already belongs to another purifier: that one (the same unit under
+        # another id, or a different unit) is what this certificate was issued for.
+        if any(
+            other is not dev and _bare_mac(other.mac_hint) == _bare_mac(mac_hint)
+            for other in self.devices.values()
+        ):
+            return "client certificate belongs to another purifier"
+        return None
+
+    def _refuse(
+        self, device_id: object, peer_ip: str, client_cn: str, refusal: str
+    ) -> NoReturn:
+        """Log one bounded, repr-escaped line and refuse the bind (the caller closes the session).
+
+        A refused purifier keeps retrying, so only the first attempt is a warning until that
+        certificate gets in again. Unknown ids share one entry: the client makes them up, and
+        must not be able to grow the set or repeat the warning with them.
+        """
+        shown = device_id[:80] if isinstance(device_id, str) else type(device_id).__name__
+        known_id = device_id if isinstance(device_id, str) and device_id in self.devices else ""
+        key = (client_cn, refusal, known_id)
+        level = logging.DEBUG if key in self._warned_refusals else logging.WARNING
+        self._warned_refusals.add(key)
+        _LOGGER.log(
+            level,
+            "Refused purifier session from %s (cn=%r, device_id=%r): %s"
+            " (further attempts are logged at debug level)",
+            peer_ip,
+            client_cn[:80],
+            shown,
+            refusal,
+        )
+        raise _BindRefused(refusal)
+
     def _bind_device(
         self,
         *,
-        device_id: str,
+        device_id: object,
         device_group: str,
         model_id: str = "C545",
         control_topic: str,
@@ -586,7 +955,30 @@ class OpenixMqttServer:
         peer_ip: str,
         client_cn: str,
         mac_hint: str,
+        cert_fingerprint: str = "",
+        bound_device: OpenixDevice | None = None,
     ) -> OpenixDevice:
+        """Bind this session to a purifier, or raise `_BindRefused` without touching any purifier.
+
+        Authorization runs before anything else, so a refused attempt never closes or disturbs
+        the session that legitimately holds the purifier.
+        """
+        if not isinstance(device_id, str) or not DEVICE_ID_RE.fullmatch(device_id):
+            self._refuse(device_id, peer_ip, client_cn, "malformed device id")
+        if not _valid_model_id(model_id):
+            self._refuse(device_id, peer_ip, client_cn, "malformed model id")
+        refusal = self._bind_refusal(device_id, mac_hint, bound_device)
+        if refusal is not None:
+            self._refuse(device_id, peer_ip, client_cn, refusal)
+        if self._check_certificate is not None:
+            refusal = self._check_certificate(device_id, mac_hint, cert_fingerprint)
+            if refusal is not None:
+                known = self.devices.get(device_id)
+                if known is not None and self._on_certificate_refused is not None:
+                    self._on_certificate_refused(known)
+                self._refuse(device_id, peer_ip, client_cn, refusal)
+        self._warned_refusals = {key for key in self._warned_refusals if key[0] != client_cn}
+
         is_new = device_id not in self.devices
         dev = self.devices.get(device_id)
         if dev is None:
@@ -633,6 +1025,8 @@ class OpenixMqttServer:
             peer_ip,
             client_cn or "<none>",
         )
+        if cert_fingerprint and self._on_certificate_bound:
+            self._on_certificate_bound(device_id, mac_hint, cert_fingerprint)
         if is_new and self._on_device_new:
             self._on_device_new(dev)
         self._notify(dev)
@@ -651,6 +1045,7 @@ class OpenixMqttServer:
         peer_ip: str,
         client_cn: str,
         mac_hint: str,
+        cert_fingerprint: str,
     ) -> OpenixDevice | None:
         try:
             data = json.loads(payload.decode("utf-8"))
@@ -668,7 +1063,10 @@ class OpenixMqttServer:
         dev_group = values.get("deviceGroup")
         model_id = values.get("modelId")
         api_no = str(values.get("apiNo", ""))
-        if not dev_id or not dev_group or not isinstance(model_id, str) or not model_id:
+        if not dev_id or not dev_group or not isinstance(model_id, str) or not _valid_model_id(model_id):
+            return bound_device
+        if bound_device is not None and dev_id != bound_device.device_id:
+            # One connection speaks for one purifier; a report for another id is ignored
             return bound_device
 
         suffix = f"{dev_group}/{model_id}/{dev_id}"
@@ -677,8 +1075,9 @@ class OpenixMqttServer:
             return bound_device
 
         if bound_device is None:
+            # No str() coercion: a non-string id is refused by `_bind_device`
             bound_device = self._bind_device(
-                device_id=str(dev_id),
+                device_id=dev_id,
                 device_group=str(dev_group),
                 model_id=model_id,
                 control_topic=expected_control,
@@ -686,6 +1085,7 @@ class OpenixMqttServer:
                 peer_ip=peer_ip,
                 client_cn=client_cn,
                 mac_hint=mac_hint,
+                cert_fingerprint=cert_fingerprint,
             )
 
         bound_device.last_seen = time.time()
@@ -703,7 +1103,7 @@ class OpenixMqttServer:
             return bound_device
 
         _LOGGER.debug(
-            "Winix %s %s event %s attrs=%s",
+            "Winix %s %s event %.40r attrs=%.400r",
             bound_device.model_id,
             bound_device.device_id,
             api_no,
@@ -830,6 +1230,8 @@ class OpenixMqttServer:
         power on -> Manual -> High would publish two intermediate states. Holding them lets
         Home Assistant and HomeKit see a single clean transition to the final state.
         """
+        if self.devices.get(dev.device_id) is not dev:
+            return  # removed while an operation was still running
         if dev.hold_count:
             dev.update_held = True
             return
@@ -888,7 +1290,9 @@ class OpenixMqttServer:
     async def async_set_display_brightness(self, device_id: str, level: str) -> None:
         code = BRIGHTNESS_TO_CODE.get(level)
         if code is None:
-            raise ValueError(f"Unsupported display brightness: {level!r}")
+            raise OpenixCommandError(
+                "unsupported_brightness", f"Unsupported display brightness: {level!r}"
+            )
         async with self._operation(device_id) as dev:
             await self._step(dev, ATTR_DISPLAY_BRIGHTNESS, code)
 
@@ -902,7 +1306,7 @@ class OpenixMqttServer:
         """Set a fixed speed (or Sleep), powering on and leaving Auto first if needed."""
         code = FAN_SPEED_TO_CODE.get(speed)
         if not code:
-            raise ValueError(f"Unsupported fan speed: {speed!r}")
+            raise OpenixCommandError("unsupported_speed", f"Unsupported fan speed: {speed!r}")
         async with self._operation(device_id) as dev:
             await self._ensure_on(dev)
             # Sleep is accepted from Auto directly; a fixed speed needs Manual mode first

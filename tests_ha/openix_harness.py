@@ -47,7 +47,7 @@ from custom_components.openix.protocol import (
 
 BROKER_HOST = "localhost"
 MAC = "AABBCC112233"
-DEVICE_ID = "AABBCC112233_ha"
+DEVICE_ID = "AABBCC112233_HA00000001"  # MAC plus the setup token of its last pairing
 
 
 async def wait_for(
@@ -78,6 +78,26 @@ def build_test_pki() -> Pki:
     ca_cert_pem, ca_key_pem = _generate_local_device_ca()
 
     srv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_cert_pem = self_signed_broker_cert(srv_key)
+
+    device_cert_pem, device_key_pem = mint_purifier_credentials(ca_cert_pem, ca_key_pem, MAC)
+    return Pki(
+        storage_data={
+            "device_ca_cert_pem": ca_cert_pem,
+            "device_ca_key_pem": ca_key_pem,
+            "identity_key_pem": dump_private_key_pem(ed25519.Ed25519PrivateKey.generate()),
+            "server_key_pem": dump_private_key_pem(srv_key),
+            "server_cert_pem": server_cert_pem,
+            "broker_host": BROKER_HOST,
+        },
+        server_cert_pem=server_cert_pem,
+        device_cert_pem=device_cert_pem,
+        device_key_pem=device_key_pem,
+    )
+
+
+def self_signed_broker_cert(srv_key: rsa.RSAPrivateKey) -> str:
+    """A broker certificate for `srv_key` that the simulated purifier can be told to trust."""
     now = datetime.now(timezone.utc)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, BROKER_HOST)])
     server_cert = (
@@ -105,22 +125,7 @@ def build_test_pki() -> Pki:
         )
         .sign(srv_key, hashes.SHA256())
     )
-    server_cert_pem = server_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
-
-    device_cert_pem, device_key_pem = mint_purifier_credentials(ca_cert_pem, ca_key_pem, MAC)
-    return Pki(
-        storage_data={
-            "device_ca_cert_pem": ca_cert_pem,
-            "device_ca_key_pem": ca_key_pem,
-            "identity_key_pem": dump_private_key_pem(ed25519.Ed25519PrivateKey.generate()),
-            "server_key_pem": dump_private_key_pem(srv_key),
-            "server_cert_pem": server_cert_pem,
-            "broker_host": BROKER_HOST,
-        },
-        server_cert_pem=server_cert_pem,
-        device_cert_pem=device_cert_pem,
-        device_key_pem=device_key_pem,
-    )
+    return server_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
 
 def _boot_attrs() -> dict[str, str]:
@@ -144,15 +149,22 @@ class FakePurifier:
     Like the real unit it applies every incoming A211 attribute and answers with a *full*
     A210 report, also when the value did not change. Sleep forces Manual + PlasmaWave off
     and leaving it (a mode change while sleeping) drops back to Low, as on the real unit.
+
+    Pairing it again gives it a new device id: its MAC plus the setup token it was handed (seen
+    on a C545 on 2026-12-21). `device_id` is the id from the pairing before the test.
     """
 
+    # What the helper would put in the address right now: the key of the window that is open
+    window_key: Callable[[], str | None] = staticmethod(lambda: None)
+
     def __init__(
-        self, pki: Pki, port: int, *, mac: str = MAC, device_id: str = DEVICE_ID
+        self, pki: Pki, port: int, *, mac: str = MAC, device_id: str = DEVICE_ID, model: str = "C545"
     ) -> None:
         self._pki = pki
         self._port = port
         self.mac = mac
         self.device_id = device_id
+        self.model = model  # the model id the unit names in its topics and reports
         # The pre-made certificate belongs to the default unit; a new unit must call provision()
         self._credentials: tuple[str, str] | None = (
             (pki.device_cert_pem, pki.device_key_pem) if mac == MAC else None
@@ -161,6 +173,7 @@ class FakePurifier:
         self.ignore: set[str] = set()
         self.received: list[tuple[str, str]] = []
         self._pid = 100
+        self._was_in_use = False
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._task: asyncio.Task[None] | None = None
@@ -171,7 +184,7 @@ class FakePurifier:
 
     @property
     def control_topic(self) -> str:
-        return f"Winix/Control/Air01/C545/{self.device_id}"
+        return f"Winix/Control/Air01/{self.model}/{self.device_id}"
 
     async def provision(self, auth_port: int) -> None:
         """Fetch the client certificate from the local /auth server, as a factory-reset unit does."""
@@ -181,8 +194,21 @@ class FakePurifier:
         reply = await self._auth_get(auth_port, f"/auth/register/auth/{self.mac}/{token}")
         assert reply["headers"]["resultCode"] == "S100", reply
         self._credentials = (reply["body"]["deviceCert"], reply["body"]["privateKey"])
+        if self._was_in_use:
+            self.device_id = f"{self.mac}_{token}"
 
     async def _auth_get(self, port: int, path: str) -> dict[str, Any]:
+        return (await self.auth_request(port, path, key=self.window_key()))[1]
+
+    async def auth_request(self, port: int, path: str, *, key: str | None) -> tuple[int, dict[str, Any]]:
+        """One request to the local /auth server with this key in the address (None: none).
+
+        Returns the HTTP status and the JSON body. `provision()` always passes the key of the
+        open window; this is for asking without it or with a wrong one.
+        """
+        if key:
+            # Part of the address the helper gives the unit, which builds its requests from it
+            path = path.replace("/auth/", f"/auth/{key}/", 1)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
         ctx.set_ciphers("AES128-SHA256:AES256-SHA256")
@@ -196,7 +222,8 @@ class FakePurifier:
             )
             await writer.drain()
             raw = await asyncio.wait_for(reader.read(), timeout=30)
-            return json.loads(raw.split(b"\r\n\r\n", 1)[1])
+            head, body = raw.split(b"\r\n\r\n", 1)
+            return int(head.split()[1]), json.loads(body)
         finally:
             writer.close()
             with contextlib.suppress(Exception):
@@ -232,10 +259,11 @@ class FakePurifier:
         await writer.drain()
         assert (await read_mqtt_packet(reader, timeout_s=5))[0] == MQTT_SUBACK
 
+        self._was_in_use = True
         self._reader, self._writer = reader, writer
         self._task = asyncio.create_task(self._run(reader, writer))
         if announce:
-            await self.send("A100", {}, topic=f"Winix/Conn/Air01/C545/{self.device_id}")
+            await self.send("A100", {}, topic=f"Winix/Conn/Air01/{self.model}/{self.device_id}")
 
     async def _run(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         with contextlib.suppress(asyncio.IncompleteReadError, ssl.SSLError, OSError):
@@ -267,7 +295,7 @@ class FakePurifier:
     ) -> None:
         """Publish one Winix event (A100/A210/A220/A240...) to the broker."""
         assert self._writer is not None
-        topic = topic or f"Winix/Event/Air01/C545/{self.device_id}"
+        topic = topic or f"Winix/Event/Air01/{self.model}/{self.device_id}"
         self._pid += 1
         message = json.dumps(
             {
@@ -275,7 +303,7 @@ class FakePurifier:
                 "values": {
                     "apiNo": api_no,
                     "deviceGroup": "Air01",
-                    "modelId": "C545",
+                    "modelId": self.model,
                     "attributes": attributes,
                 },
             }
@@ -309,9 +337,10 @@ class FakePurifier:
 class FakeCertAuthority:
     """Stands in for the certificate relay, AWS ACME and the manual-certificate check.
 
-    Nothing touches the network. Every certificate it hands out is the test PKI's broker
-    certificate, so a running broker can load it. Set `relay_error` / `acme_error` to make the
-    next calls fail; `accept_manual` swaps the real Amazon-Root-CA check for a pass.
+    Nothing touches the network. Like the real services it certifies the key of each request
+    (a new one every time), so a running broker can load the result. Set `relay_error` /
+    `acme_error` to make the next calls fail; `accept_manual` swaps the real Amazon-Root-CA
+    check for a pass.
     """
 
     def __init__(self, pki: Pki) -> None:
@@ -319,27 +348,29 @@ class FakeCertAuthority:
         self.relay_host = "u-0123456789ab.ox.example.test"
         self.relay_error: Exception | None = None
         self.relay_calls: list[str] = []
+        self.relay_access_keys: list[str] = []  # the access_key each relay call carried
         self.acme_error: Exception | None = None
         self.acme_calls: list[tuple[str, str, str | None, str | None]] = []
         self.accept_manual = False
 
-    def _issued(self, host: str, account_url: str = "") -> IssuedCertResult:
+    def _issued(self, host: str, server_key: rsa.RSAPrivateKey, account_url: str = "") -> IssuedCertResult:
         now = datetime.now(timezone.utc)
         return IssuedCertResult(
             hostname=host,
-            fullchain_pem=self.pki.server_cert_pem,
+            fullchain_pem=self_signed_broker_cert(server_key),
             not_before=now - timedelta(days=1),
             not_after=now + timedelta(days=60),
             account_url=account_url,
         )
 
     async def request_relay_certificate(
-        self, _session: Any, relay_url: str, _identity_key: Any, _server_key: Any, **_kw: Any
+        self, _session: Any, relay_url: str, _identity_key: Any, server_key: Any, **_kw: Any
     ) -> IssuedCertResult:
         self.relay_calls.append(relay_url)
+        self.relay_access_keys.append(str(_kw.get("access_key", "")))
         if self.relay_error is not None:
             raise self.relay_error
-        return self._issued(self.relay_host)
+        return self._issued(self.relay_host, server_key)
 
     @property
     def acme_client_class(self) -> type:
@@ -356,10 +387,10 @@ class FakeCertAuthority:
                 return "https://acme.example.test/acct/1"
 
             async def issue_certificate(
-                self, host: str, _server_key: Any, *, eab_kid: str | None, eab_hmac: str | None
+                self, host: str, server_key: Any, *, eab_kid: str | None, eab_hmac: str | None
             ) -> IssuedCertResult:
                 authority.acme_calls.append((host, self.directory, eab_kid, eab_hmac))
-                return authority._issued(host, "https://acme.example.test/acct/1")
+                return authority._issued(host, server_key, "https://acme.example.test/acct/1")
 
         return _Client
 

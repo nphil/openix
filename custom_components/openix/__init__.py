@@ -21,7 +21,14 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
     Platform,
 )
-from homeassistant.core import CoreState, Event, HomeAssistant, ServiceCall
+from homeassistant.core import (
+    CoreState,
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+)
 from homeassistant.exceptions import (
     ConfigEntryNotReady,
     HomeAssistantError,
@@ -32,6 +39,7 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
@@ -168,16 +176,19 @@ async def async_remove_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> N
 async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: OpenixConfigEntry, device_entry: dr.DeviceEntry
 ) -> bool:
-    """Allow deleting a purifier from the UI once it is no longer connected.
+    """Allow deleting a purifier from the UI, connected or not.
 
-    A purifier that is still plugged in and paired would simply reconnect and reappear,
-    so removal is refused while its mTLS session is up.
+    Its certificate stops working here, so a unit that is still plugged in keeps retrying but
+    stays out until it is paired again. Refusing while it is connected would mean that a device
+    that should not be there could not be removed for as long as it stays connected.
     """
     hub = entry.runtime_data
-    device_id = next(
-        (ident for domain, ident in device_entry.identifiers if domain == DOMAIN), None
-    )
-    return device_id is None or await hub.async_forget_device(device_id)
+    # All of them: one paired twice with an older version has two, and whichever stayed behind
+    # would bring the device back
+    for domain, device_id in device_entry.identifiers:
+        if domain == DOMAIN:
+            await hub.async_forget_device(device_id)
+    return True
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> None:
@@ -185,7 +196,14 @@ async def _async_reload_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> 
 
 
 def _register_services(hass: HomeAssistant) -> None:
-    """Register the service actions once, in `async_setup`; the hub is looked up per call."""
+    """Register the service actions once, in `async_setup`; the hub is looked up per call.
+
+    All four are admin-only: `start_pairing` opens the unauthenticated local /auth window
+    that hands device certificates to LAN hosts, `renew_certificate` spends ACME and relay
+    rate limits, and `send_attribute` writes raw settings to a purifier. The admin helper
+    rejects a non-admin user with `Unauthorized` and lets calls without a user (automations,
+    scripts) through.
+    """
 
     def _loaded_hub() -> OpenixHub:
         hub = get_loaded_hub(hass)
@@ -195,17 +213,38 @@ def _register_services(hass: HomeAssistant) -> None:
             )
         return hub
 
-    async def _svc_start_pairing(call: ServiceCall) -> None:
+    def _purifier_of(entity_id: str) -> str:
+        """The device id of the purifier one of our entities belongs to."""
+        ent = er.async_get(hass).async_get(entity_id)
+        dev_entry = dr.async_get(hass).async_get(ent.device_id) if ent and ent.device_id else None
+        device_id = next(
+            (ident for dom, ident in dev_entry.identifiers if dom == DOMAIN), None
+        ) if dev_entry else None
+        if not device_id:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="not_an_openix_purifier",
+                translation_placeholders={"entity_id": entity_id},
+            )
+        return device_id
+
+    async def _svc_start_pairing(call: ServiceCall) -> ServiceResponse:
         hub = _loaded_hub()
         timeout_s = int(call.data.get("duration", DEFAULT_PAIRING_TIMEOUT_S))
+        entity_id = call.data.get("entity_id")
+        pair_again_id = _purifier_of(str(entity_id)) if entity_id else None
         try:
-            await hub.async_start_pairing(timeout_s=timeout_s)
+            # A caller that does not take the response could not give the key to the purifier
+            await hub.async_start_pairing(
+                timeout_s=timeout_s, pair_again_id=pair_again_id, with_key=call.return_response
+            )
         except (OSError, CertProvisionError) as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="pairing_failed",
                 translation_placeholders={"error": str(err)},
             ) from err
+        return {"window_key": hub.window_key} if call.return_response else None
 
     async def _svc_stop_pairing(_call: ServiceCall) -> None:
         await _loaded_hub().async_stop_pairing()
@@ -231,17 +270,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 translation_domain=DOMAIN, translation_key="attribute_required"
             )
 
-        ent = er.async_get(hass).async_get(entity_id)
-        dev_entry = dr.async_get(hass).async_get(ent.device_id) if ent and ent.device_id else None
-        device_id = next(
-            (ident for dom, ident in dev_entry.identifiers if dom == DOMAIN), None
-        ) if dev_entry else None
-        if not device_id:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="not_an_openix_purifier",
-                translation_placeholders={"entity_id": entity_id},
-            )
+        device_id = _purifier_of(entity_id)
         try:
             confirmed = await hub.mqtt_server.async_send_command(device_id, attr, val)
         except ConnectionError as err:
@@ -256,7 +285,8 @@ def _register_services(hass: HomeAssistant) -> None:
             "Openix send_attribute %s -> %s=%s (confirmed)", device_id, attr, val
         )
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "start_pairing",
         _svc_start_pairing,
@@ -264,18 +294,30 @@ def _register_services(hass: HomeAssistant) -> None:
             {
                 vol.Optional("duration", default=DEFAULT_PAIRING_TIMEOUT_S): vol.All(
                     vol.Coerce(int), vol.Range(min=60, max=1800)
-                )
+                ),
+                vol.Optional("entity_id"): cv.entity_id,
             }
         ),
+        supports_response=SupportsResponse.OPTIONAL,
     )
-    hass.services.async_register(DOMAIN, "stop_pairing", _svc_stop_pairing)
-    hass.services.async_register(
+    # The admin helper defaults to an empty schema that rejects extra keys; stop_pairing was
+    # registered without a schema and so accepted (and ignored) any data, so keep that.
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "stop_pairing",
+        _svc_stop_pairing,
+        schema=vol.Schema({}, extra=vol.ALLOW_EXTRA),
+    )
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "renew_certificate",
         _svc_renew_certificate,
         schema=vol.Schema({vol.Optional("force", default=True): bool}),
     )
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         "send_attribute",
         _svc_send_attribute,

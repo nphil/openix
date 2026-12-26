@@ -16,6 +16,7 @@ CONF_BROKER_HOST = "broker_host"
 CONF_MQTT_PORT = "mqtt_port"
 CONF_AUTH_PORT = "auth_port"
 CONF_RELAY_URL = "relay_url"
+CONF_RELAY_ACCESS_KEY = "relay_access_key"
 CONF_ACME_DIRECTORY = "acme_directory"
 CONF_ACME_EAB_KID = "acme_eab_kid"
 CONF_ACME_EAB_HMAC = "acme_eab_hmac"
@@ -32,6 +33,9 @@ DEFAULT_RELAY_URL = "https://openix.15ch.uk"
 DEFAULT_MQTT_HOST = "0.0.0.0"
 DEFAULT_MQTT_PORT = 8894
 DEFAULT_AUTH_PORT = 443
+# The longest /auth address a C545 was seen to accept in DP0200 (2026-12-21, wifi_ver 7596).
+# With 71 characters it stopped answering; the lengths in between were not tried.
+MAX_AUTH_URL_LEN = 63
 DEFAULT_PAIRING_TIMEOUT_S = 600
 DEFAULT_HANDSHAKE_TIMEOUT_S = 45.0
 DEFAULT_CLIENT_IDLE_TIMEOUT_S = 180.0
@@ -44,6 +48,10 @@ POWER_OUTAGE_BOOT_WINDOW_S = 20.0
 # A dropped purifier needs ~15 s for its RSA handshake alone; entities keep their last
 # state this long so reconnects (Wi-Fi blips, cert renewal, HA restart) never flap.
 RECONNECT_GRACE_S = 90.0
+# After a pairing window closes (or Home Assistant starts), a re-paired purifier has this long to
+# connect with its new certificate before use of the old one makes the new one invalid. Measured
+# on a C545: about 15 s from certificate to connection; the rest allows for failed attempts.
+NEW_CERTIFICATE_GRACE_S = 300.0
 SOCKET_CLOSE_TIMEOUT_S = 3.0
 BROKER_RESTART_RETRY_S = 60
 STATE_SAVE_DELAY_S = 10

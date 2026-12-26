@@ -16,11 +16,13 @@
         "description": "Openix will generate a private key locally inside Home Assistant and request a free Amazon Root CA 1 certificate for your unique subdomain. Your private key never leaves Home Assistant.\n\nLast detail: {error_detail}",
         "data": {
           "relay_url": "Openix Certificate Relay URL",
+          "relay_access_key": "Relay Access Key (optional)",
           "mqtt_port": "Local mTLS MQTT Port (auto-checked free port, default 8894)",
           "auth_port": "Temporary Local Pairing Port (default 443)"
         },
         "data_description": {
           "relay_url": "The web address of the free certificate relay that signs your certificate. Keep the default unless you run your own relay.",
+          "relay_access_key": "Only for a private relay that requires an access key (OPENIX_ACCESS_KEY). Leave it empty for the default public relay. It is kept in Home Assistant's configuration storage and removed from diagnostics.",
           "mqtt_port": "The port on Home Assistant that your purifiers connect to once they are paired. Keep the suggested free port unless you need a different one.",
           "auth_port": "The port Home Assistant opens only while you pair a purifier. Keep 443 unless another app on this computer already uses it."
         }
@@ -89,10 +91,12 @@
         "title": "Switch to Quick Setup (Certificate Relay)",
         "description": "Quick Setup gives you a new hostname under the relay's domain when you come from another mode, so purifiers must be paired again.\n\nLast detail: {error_detail}",
         "data": {
-          "relay_url": "Openix Certificate Relay URL"
+          "relay_url": "Openix Certificate Relay URL",
+          "relay_access_key": "Relay Access Key (optional)"
         },
         "data_description": {
-          "relay_url": "The web address of the free certificate relay that signs your certificate. Keep the default unless you run your own relay."
+          "relay_url": "The web address of the free certificate relay that signs your certificate. Keep the default unless you run your own relay.",
+          "relay_access_key": "Only for a private relay that requires an access key (OPENIX_ACCESS_KEY). The saved key is not shown here: enter it again to keep it, because leaving this empty removes it. It is kept in Home Assistant's configuration storage and removed from diagnostics."
         }
       },
       "reconfigure_aws_acme": {
@@ -130,6 +134,7 @@
       "relay_unreachable": "Could not reach the certificate relay. Check internet access or relay URL.",
       "relay_error": "The certificate relay returned an error. See detail above.",
       "relay_rate_limited": "Daily certificate limit reached on the relay. Try again later.",
+      "relay_unauthorized": "The certificate relay requires an access key, or the access key you entered is wrong. Enter the key its operator set as OPENIX_ACCESS_KEY.",
       "acme_unreachable": "Could not reach the AWS ACME directory URL.",
       "acme_auth_failed": "AWS ACME rejected your EAB Key ID / HMAC Key.",
       "acme_domain_pending": "Your domain's AWS ACM validation CNAME is not active yet.",
@@ -153,7 +158,7 @@
     "abort": {
       "already_configured": "Openix hub is already configured. Open Configure on the integration to pair purifiers or adjust settings.",
       "already_in_progress": "Openix setup is already open in another window. Finish or close it first.",
-      "reconfigure_successful": "Openix settings updated. Purifiers reconnect on their own; if you changed the hostname or the MQTT port, pair each purifier again."
+      "reconfigure_successful": "Openix settings updated. Purifiers reconnect on their own; if you changed the hostname or the MQTT port, open Configure and choose Re-pair a Purifier for each one."
     }
   },
   "options": {
@@ -162,12 +167,13 @@
         "title": "Openix Hub",
         "menu_options": {
           "pair_purifier": "Pair a New Winix Purifier (Guided Wizard)",
+          "pair_again": "Re-pair a Purifier",
           "hub_settings": "Pairing Port & Certificate Status"
         }
       },
       "pair_purifier": {
         "title": "Pair a Winix Purifier",
-        "description": "Home Assistant could not open the pairing window.\n\nDetails: {error_detail}\n\nSelect Submit to try again.",
+        "description": "The pairing window is not open yet.\n\nDetails: {error_detail}\n\nSelect Submit to continue.",
         "data": {}
       },
       "hub_settings": {
@@ -194,18 +200,59 @@
           "area": "The room this purifier belongs to. You can leave it empty and set it later."
         }
       },
+      "pair_again": {
+        "title": "Re-pair a purifier",
+        "description": "Use this when a purifier no longer connects, or after you changed the hostname or the MQTT port. Openix keeps accepting its old pairing until it connects with the new one.",
+        "data": {
+          "purifier": "Purifier"
+        },
+        "data_description": {
+          "purifier": "The purifier in front of you. The code in brackets is the end of its MAC address."
+        }
+      },
+      "wait_pair_again": {
+        "title": "Re-pair a purifier",
+        "description": "The pairing window is not open yet.\n\nDetails: {error_detail}\n\nSelect Submit to continue.",
+        "data": {}
+      },
+      "pair_again_done": {
+        "title": "Purifier re-paired",
+        "description": "**{name}** is connected with its new pairing. Its name, room and history are unchanged.",
+        "menu_options": {
+          "pair_again": "Re-pair another purifier",
+          "pair_finish": "Finish"
+        }
+      },
       "pair_next": {
         "title": "Purifier added",
-        "description": "**{name}** is ready in Home Assistant. Pair another purifier, or finish.",
+        "description": "**{name}** is ready in Home Assistant. Pair another purifier, or finish.\n\nJoined while this window was open: {joined}. If you do not recognize one, delete it from the Openix page.",
         "menu_options": {
           "pair_purifier": "Pair another purifier",
           "pair_finish": "Finish"
         }
       },
+      "paired_purifier_asked": {
+        "title": "This purifier is already paired",
+        "description": "A purifier you already have asked for a new pairing: **{purifiers}**. It was refused, because Pair a New is only for purifiers Home Assistant does not know yet.\n\nIf you just ran the helper for it, it is offline now. Choose Re-pair a purifier right away. If its light still blinks after 2 minutes, run the helper again.\n\nIf you did not, ignore this: nothing was given out, and you can go on waiting for a new purifier.",
+        "menu_options": {
+          "pair_again": "Re-pair a purifier",
+          "pair_purifier": "Wait for a new purifier",
+          "pair_finish": "Close"
+        }
+      },
+      "paired_purifier_cannot_pair_again": {
+        "title": "This purifier is already paired",
+        "description": "A purifier you already have asked for a new pairing: **{purifiers}**. It was refused, because Pair a New is only for purifiers Home Assistant does not know yet.\n\nIf you just ran the helper for it: this purifier cannot be paired again, because Openix has no MAC address for it or cannot give it the same id again. Delete it and pair it as a new purifier.\n\nIf you did not, ignore this: nothing was given out, and you can go on waiting for a new purifier.",
+        "menu_options": {
+          "pair_purifier": "Wait for a new purifier",
+          "pair_finish": "Close"
+        }
+      },
       "pairing_timed_out": {
         "title": "No purifier connected",
-        "description": "The pairing window closed before a purifier connected. Nothing was changed.",
+        "description": "The pairing window closed before the purifier connected. A purifier that was paired before stays paired.",
         "menu_options": {
+          "pair_again": "Try again",
           "pair_purifier": "Try again",
           "pair_finish": "Close"
         }
@@ -218,6 +265,7 @@
       "relay_unreachable": "Could not reach the certificate relay.",
       "relay_error": "Certificate relay returned an error.",
       "relay_rate_limited": "Relay daily rate limit reached.",
+      "relay_unauthorized": "The certificate relay requires an access key, or the saved access key is wrong. Enter the key again under Reconfigure.",
       "acme_unreachable": "Could not reach AWS ACME directory.",
       "acme_auth_failed": "AWS ACME rejected EAB credentials.",
       "acme_domain_pending": "AWS ACM domain validation CNAME is not active yet.",
@@ -234,15 +282,18 @@
       "cert_error": "Certificate operation failed.",
       "invalid_hostname": "Enter a full hostname such as openix.yourdomain.com (no https://, path or port).",
       "pairing_failed": "Could not open the pairing window. See the error detail below and the Home Assistant log.",
+      "no_window_key": "The setup address below is too long for the one-time key that normally protects pairing: a purifier accepts about 63 characters in all. You can still pair, but another device on your network could ask for the purifier's certificate first. Submit to pair without the key, or close this and use a shorter hostname.",
       "device_not_ready": "Home Assistant has not created the device yet. Select Submit again in a moment."
     },
     "abort": {
       "hub_not_running": "Openix hub is not running. Reload the integration first.",
+      "nothing_to_pair_again": "There is no purifier to pair again. Choose Pair a New Winix Purifier instead.",
       "pairing_complete": "Pairing window closed cleanly. Your connected purifiers remain online.",
       "settings_saved": "Openix settings updated."
     },
     "progress": {
-      "wait_for_purifier": "Waiting for your purifier. Use a Mac, Windows or Linux computer (a phone can't do this step).\n\n1. Paste one command into a terminal:\n   - Mac or Linux: `{mac_cmd}`\n   - Windows PowerShell: `{win_cmd}`\n2. When it asks, hold the purifier's Wi-Fi button for 3 seconds, then join the **WINIX SMART** Wi-Fi network.\n3. Pick your home Wi-Fi (press Enter if it is the one shown) and type its password.\n\nPrefer a page with copy buttons and a checklist? Open {pair_url} on that computer.\n\nThis screen moves on by itself when the purifier connects."
+      "wait_for_purifier": "Waiting for your purifier. Use a Mac, Windows or Linux computer (a phone can't do this step).\n\n1. Paste one command into a terminal. Each is a single long line: click three times in its box to select all of it.\n\n   Mac or Linux:\n\n   ```\n   {mac_cmd}\n   ```\n\n   Windows PowerShell:\n\n   ```\n   {win_cmd}\n   ```\n\n2. When it asks, hold the purifier's Wi-Fi button for 3 seconds (even if its light already blinks), then join the **WINIX SMART** Wi-Fi network.\n3. Pick your home Wi-Fi (press Enter if it is the one shown) and type its password.\n\nThe commands check the helper they download, but nothing checks the commands themselves. If you opened Home Assistant over plain http, or your browser warned about its certificate, use them only on a network you trust.\n\nPrefer a page with copy buttons and a checklist? Open {pair_url} on that computer.\n\nThis screen moves on by itself when the purifier connects.",
+      "wait_for_purifier_again": "Waiting for **{name}** to connect with its new pairing. It keeps its name, room and history. Use a Mac, Windows or Linux computer (a phone can't do this step).\n\n1. Paste one command into a terminal. Each is a single long line: click three times in its box to select all of it.\n\n   Mac or Linux:\n\n   ```\n   {mac_cmd}\n   ```\n\n   Windows PowerShell:\n\n   ```\n   {win_cmd}\n   ```\n\n2. When it asks, hold the purifier's Wi-Fi button for 3 seconds (even if its light already blinks), then join the **WINIX SMART** Wi-Fi network.\n3. Pick your home Wi-Fi (press Enter if it is the one shown) and type its password.\n\nThe commands check the helper they download, but nothing checks the commands themselves. If you opened Home Assistant over plain http, or your browser warned about its certificate, use them only on a network you trust.\n\nPrefer a page with copy buttons and a checklist? Open {pair_url} on that computer.\n\nThis screen moves on by itself when the purifier connects."
     }
   },
   "entity": {
@@ -348,6 +399,12 @@
     "unknown_device": {
       "message": "This purifier is not known to Openix."
     },
+    "unsupported_brightness": {
+      "message": "This display brightness is not supported. Choose off, low, medium or high."
+    },
+    "unsupported_speed": {
+      "message": "This fan speed is not supported. Choose low, medium, high, turbo or sleep."
+    },
     "not_an_openix_purifier": {
       "message": "{entity_id} is not an Openix purifier."
     },
@@ -369,6 +426,9 @@
     "pairing_failed": {
       "message": "Pairing could not be started: {error}"
     },
+    "cannot_pair_again": {
+      "message": "This purifier cannot be paired again, because Openix does not know it, has no MAC address for it, or cannot give it the same id again. Delete it and pair it as a new purifier."
+    },
     "certificate_renewal_failed": {
       "message": "The broker certificate could not be renewed: {error}"
     }
@@ -385,16 +445,32 @@
     "broker_not_running": {
       "title": "Openix local broker is not running",
       "description": "The local broker that your purifiers connect to could not be started on port {port} for several minutes (last error: {error}). Another program may be using that port. Free the port or choose another one with Reconfigure on the Openix integration. This message goes away by itself once the broker is running."
+    },
+    "purifier_certificate_refused": {
+      "title": "{name} cannot connect",
+      "description": "A device that says it is **{name}** tried to connect with a certificate Openix does not have on record for it, so it was refused. This can happen after you restored an older Home Assistant backup.\n\nTo fix it, open Configure on the Openix integration, choose Re-pair a Purifier and follow the steps. The purifier keeps its name, room and history. This message goes away by itself once the purifier connects."
+    },
+    "purifier_identity_used": {
+      "title": "Another device tried to connect as {name}",
+      "description": "While **{name}** was connected, a second device tried to connect in its place with a different certificate and was refused.\n\nChange something on {name} in Home Assistant, for example the fan speed. If the purifier reacts, nothing is needed: you can ignore this message, but it is worth finding out which device it was (the Home Assistant log has its address). If the purifier does not react, the connected device is not your purifier: open Configure on the Openix integration and choose Re-pair a Purifier. This message goes away once you re-pair or delete the purifier, or when Home Assistant restarts."
+    },
+    "pairing_second_address": {
+      "title": "Two devices asked to be the same purifier",
+      "description": "While the pairing window was open, two network addresses asked for a certificate for the same purifier (MAC address ending in: {purifiers}). Openix gave one only to the first. This can be the purifier itself after it got a new address, or another device on your network pretending to be it.\n\nCheck that the purifier reacts when you change something in Home Assistant. If it does, you can ignore this message. If it does not, open Configure on the Openix integration and choose Re-pair a Purifier; if you had only just added it, delete it and pair it as a new purifier instead. This message goes away once the purifier is paired without a second device asking, when you delete it, when a new pairing window opens and that address never became a purifier, or when Home Assistant restarts."
     }
   },
   "services": {
     "start_pairing": {
       "name": "Start purifier pairing",
-      "description": "Opens the temporary local HTTPS /auth endpoint so a Winix air purifier can be paired directly to Home Assistant.",
+      "description": "Opens the temporary local HTTPS /auth endpoint so a Winix air purifier can be paired directly to Home Assistant. The response contains window_key, which the pairing helper needs (option --window-key, or -WindowKey on Windows). If you do not ask for the response, the window opens without a key, and any device on your network can ask for a certificate.",
       "fields": {
         "duration": {
           "name": "Duration",
           "description": "How long (in seconds) to keep the pairing window open before it closes by itself."
+        },
+        "entity_id": {
+          "name": "Purifier to re-pair",
+          "description": "Leave empty to pair a new purifier. Choose the fan of a purifier you already have to pair only that one again."
         }
       }
     },

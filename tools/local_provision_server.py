@@ -11,7 +11,7 @@ Runs four local listeners simultaneously on a host reachable from the purifier:
                   minimal MQTT 3.1.1 broker logging CONNECT/SUBSCRIBE/PUBLISH.
   - MQTT  :1883   Plain TCP MQTT 3.1.1 broker logging everything.
 
-Generates ephemeral RSA-2048 CA + server cert into --cert-dir (never committed).
+Generates an RSA-2048 CA + server cert into --cert-dir on the first run and reuses them.
 """
 
 import argparse
@@ -347,14 +347,15 @@ def main() -> int:
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--ip", required=True, help="IP placed in server cert SAN (e.g. 192.168.4.1)")
     ap.add_argument("--dns", action="append", default=["us.api.winix-iot.com", "aw8th5c7y0s10-ats.iot.us-east-1.amazonaws.com"])
-    ap.add_argument("--cert-dir", default="/tmp/openix_certs")
+    ap.add_argument("--cert-dir", help="Directory for the generated certs (default: ~/.openix-lab/provision)")
     ap.add_argument("--http-port", type=int, default=18080)
     ap.add_argument("--https-port", type=int, default=18443)
     ap.add_argument("--mqtts-port", type=int, default=18883)
     ap.add_argument("--mqtt-port", type=int, default=1883)
     args = ap.parse_args()
 
-    ca_crt, srv_crt, srv_key, cli_crt, cli_key = ensure_certs(args.cert_dir, args.ip, args.dns)
+    cert_dir = args.cert_dir or os.path.join(os.path.expanduser("~"), ".openix-lab", "provision")
+    ca_crt, srv_crt, srv_key, cli_crt, cli_key = ensure_certs(cert_dir, args.ip, args.dns)
     ca_bytes = open(ca_crt, "rb").read()
     cli_crt_text = open(cli_crt, "r").read()
     cli_key_text = open(cli_key, "r").read()

@@ -32,7 +32,7 @@
 - **Zero External Dependencies:** Pure-Python in-process TLS 1.2 mTLS MQTT 3.1.1 broker and on-demand local `/auth` server (`requirements: []` in `manifest.json`).
 - **Low-Latency Local Push & Outage Resilience:** Measured ~100 ms command-to-confirmation round-trip over local mTLS, instant state restoration across Home Assistant restarts (even on `A100`-only reconnects), offline-first broker startup, OS TCP keepalive dead-socket detection, and optional automatic power-outage resume.
 - **No Flapping:** A change that needs several steps on the purifier (power on → Manual → High) reaches Home Assistant as **one** state update, and a purifier that drops off for a moment (Wi-Fi blip, certificate renewal, Home Assistant restart) keeps its last state for up to 90 seconds instead of flipping to `unavailable`. Dashboards and Apple Home tiles stay steady.
-- **Multi-Unit Hub:** Run 1, 3, or more C545 purifiers on one Home Assistant hub — each authenticated with its own 25-year local mTLS client certificate.
+- **Multi-Unit Hub:** Run 1, 3, or more C545 purifiers on one Home Assistant hub — each authenticated with its own 25-year local mTLS client certificate. Openix remembers which certificate belongs to which purifier and refuses any other.
 - **Three Flexible Certificate & Domain Options:**
   1. **Quick Setup (Zero AWS / Zero Domain):** Free automatic subdomain via the stateless Openix certificate relay (`https://openix.15ch.uk`). Your private key is generated and kept **strictly inside your Home Assistant** — it never leaves your network.
   2. **Your Own Domain (Automatic AWS ACM Public ACME):** Bring your own domain and free AWS ACM Public ACME endpoint. Openix mints and auto-renews certificates every 30 days inside Home Assistant.
@@ -98,6 +98,7 @@ Openix solves this cleanly:
 | :--- | :--- | :--- |
 | **Certificate & domain mode** | every setup | How Openix gets the certificate the purifiers require. Quick Setup needs nothing from you; the other two use a domain you own. |
 | **Certificate relay URL** | Quick Setup | Keep the default unless you run your own relay. |
+| **Relay access key** | Quick Setup | Optional. Only for a private relay whose operator set `OPENIX_ACCESS_KEY`; leave it empty for the public relay. It is stored in Home Assistant's config storage and redacted from diagnostics; on Reconfigure, leaving it empty removes it. |
 | **Broker hostname** | your own domain | The full name the purifiers will connect to, for example `openix.yourdomain.com` (no `https://`, no port). |
 | **AWS ACME directory URL** | AWS ACME | The ACME directory address AWS Certificate Manager shows for your account. |
 | **EAB key ID / EAB HMAC key** | AWS ACME | The one-time External Account Binding values from AWS Certificate Manager. Needed only the first time; the HMAC key is not stored. |
@@ -108,8 +109,8 @@ Openix solves this cleanly:
 
 ### Changing settings later
 
-- **Configure** (options): pair a new purifier; change the pairing port; renew the hub certificate now; see the certificate's expiry.
-- **Reconfigure** (⋮ menu on the Openix entry): change the certificate mode, the hostname or the MQTT port. Changing the hostname or the MQTT port means pairing every purifier again, because each purifier stores both.
+- **Configure** (options): pair a new purifier; re-pair one you already have; change the pairing port; renew the hub certificate now; see the certificate's expiry.
+- **Reconfigure** (⋮ menu on the Openix entry): change the certificate mode, the hostname or the MQTT port. Changing the hostname or the MQTT port means re-pairing every purifier (**Configure -> Re-pair a Purifier**), because each purifier stores both.
 
 ---
 
@@ -118,10 +119,14 @@ Openix solves this cleanly:
 You need a **Mac, Windows or Linux computer with Wi-Fi** for about a minute per purifier. Nothing gets installed on it. (A phone cannot do this step: phone browsers are not allowed to talk to the purifier's setup Wi-Fi.)
 
 1. In Home Assistant, go to **Settings → Devices & Services → Openix → Configure → Pair a New Winix C545 Purifier**. A waiting screen opens with one command for Mac / Linux and one for Windows, plus a link to a page with copy buttons and a live checklist.
-2. Paste the command into a terminal on the computer **while it is still on your home Wi-Fi**. It downloads a small helper (plain Python on Mac / Linux, PowerShell on Windows) and waits for you.
-3. Hold the **Wi-Fi** button on the purifier for 3 seconds until its light blinks, then join the Wi-Fi network whose name starts with **`WINIX SMART`** on the computer. The helper notices and carries on by itself.
+2. Paste the command into a terminal on the computer **while it is still on your home Wi-Fi**. It downloads a small helper (plain Python on Mac / Linux, PowerShell on Windows) and waits for you. Copy the whole command: it ends with a key that is valid only while this pairing window is open, and without which Home Assistant gives out no certificate. The next pairing window has another key, so do not reuse an old command.
+3. Hold the **Wi-Fi** button on the purifier for 3 seconds, even if its light already blinks, then join the Wi-Fi network whose name starts with **`WINIX SMART`** on the computer. The helper notices and carries on by itself.
 4. Pick your home 2.4 GHz Wi-Fi (press Enter if it is the one offered) and type its password. The password goes straight from the computer to the purifier; Home Assistant never sees or stores it.
 5. That's it. The computer hops back to your home Wi-Fi on its own, the helper tells you when the purifier has reached Home Assistant (usually 20–35 seconds), and the Home Assistant screen moves on by itself so you can **name the purifier and pick its room**. Then pair another one or finish.
+
+**Pairing a purifier again** (it no longer connects, or you changed the hostname or the MQTT port): choose **Configure -> Re-pair a Purifier** instead, pick the purifier, and follow the same steps 2 to 4. It keeps its name, room and history. Openix keeps accepting its old pairing until it connects with the new one. **Pair a New** does not work for a purifier you already have: Openix refuses it and points you to **Re-pair a Purifier**. The purifier is offline from then on: choose **Re-pair a Purifier** right away, and it usually connects by itself. If its light still blinks after 2 minutes, run the helper again; neither waiting nor unplugging it helps then.
+
+> **Plain http:** if you open Home Assistant over `http://` (its default on a home network), the pairing page shows a warning: the page, and the command it shows, then arrive over an unencrypted connection, so someone else on the same network could alter them before the helper runs and asks for your Wi-Fi password. The command checks the helper it downloads, but nothing checks the command itself. Pair only on a network you trust, or open Home Assistant by its `https://` address. The warning describes the risk; it does not remove it. Over `https://` with a certificate your browser warned about (self-signed, for example), that warning was the only check of the page and its command, which normally do not check the certificate themselves: the same advice applies.
 
 Hidden network, or the list does not show yours? Choose `0) My network is not listed` and enter the name and the router's MAC address. The purifier only supports 2.4 GHz Wi-Fi.
 
@@ -157,10 +162,12 @@ Hidden network, or the list does not show yours? Choose `0) My network is not li
 
 | Action | What it does | Fields |
 | :--- | :--- | :--- |
-| `openix.start_pairing` | Opens the temporary pairing window without the wizard (for scripted pairing). | `duration`: seconds to keep it open, 60 to 1800, default 600 |
+| `openix.start_pairing` | Opens the temporary pairing window without the wizard (for scripted pairing). | `duration`: seconds to keep it open, 60 to 1800, default 600; `entity_id` (optional): the fan of a purifier you already have, to pair only that one again. Ask for the response (`response_variable`) to get `window_key`, which the helper needs as `--window-key` (Windows: `-WindowKey`); without it, the window has no key and any device on your network can ask for a certificate |
 | `openix.stop_pairing` | Closes the pairing window at once. | none |
 | `openix.renew_certificate` | Checks the hub certificate and renews it when due. | `force`: renew even if it is not due yet (default on) |
 | `openix.send_attribute` | Advanced: sends one raw setting to a purifier, for testing. | `entity_id`: the purifier's fan entity; `attribute`: code such as `A02`; `value`: text such as `"1"` |
+
+All four are for administrators only: a call from a non-admin user is refused, while automations and scripts can still use them. They open the pairing window, spend certificate rate limits, or write raw settings, which a household member's login should not be able to do.
 
 Everyday control uses the standard `fan.*` and `switch.*` actions. An action fails with a clear message when the purifier is offline or does not confirm the change. Openix provides no triggers or conditions of its own; use the entities.
 
@@ -301,7 +308,7 @@ automation:
 | :--- | :--- |
 | A purifier shows **Offline** | Check its **Connected** sensor and that it has power and Wi-Fi. It reconnects by itself; entities stay on their last state for 90 seconds first. |
 | "The purifier did not confirm the change" | Try again. If it repeats, the purifier's Wi-Fi signal is probably weak. |
-| Pairing: the light keeps blinking | Keep the wizard open, and check that your router resolves the hub hostname to Home Assistant. |
+| Pairing: the light keeps blinking | Keep the wizard open, run the command it shows now rather than an earlier one, and check that your router resolves the hub hostname to Home Assistant. |
 | Setup: the DNS check fails | Add the local DNS record shown in the wizard on your router, Pi-hole or AdGuard Home, then retry. |
 | Cards overlap or look old after an update | Remove a fixed `rows` value from the card, and refresh the browser or app. |
 | Anything else | Download diagnostics (**Settings → Devices & Services → Openix → ⋮ → Download diagnostics**; private data is removed) and open an [issue](https://github.com/nphil/openix/issues). More in the [Operations Guide](docs/operations.md#5-troubleshooting). |
@@ -310,7 +317,7 @@ automation:
 
 ## Removing a Purifier or the Integration
 
-**One purifier:** unplug it (or pair it somewhere else), wait until its **Connected** sensor turns off, then delete the device under **Settings → Devices & Services → Openix**. Home Assistant refuses to delete a purifier that is still connected, because it would simply reconnect and come back.
+**One purifier:** delete the device under **Settings → Devices & Services → Openix**. This also works while it is connected: Openix closes its connection. Once deleted, a purifier cannot re-add itself with its old certificate: to bring it back, pair it again (**Configure -> Pair a New Winix C545 Purifier**).
 
 **The whole integration:**
 
@@ -339,12 +346,13 @@ In both deployments, each client's subdomain (`u-<sha256(pubkey)[:12]>.<base_dom
 - [Public Integration & Firmware Assessment](docs/public-integration-and-firmware.md) — Architecture rationale, AWS ACM Public ACME notes, and custom firmware feasibility
 - [Research Log](docs/research.md) — Hardware recon and verification experiments
 - [Operations Guide](docs/operations.md) — Certificate lifecycle, troubleshooting, and recovery
+- [Cryptography Inventory](CRYPTO.md) - What is encrypted and signed with what, and the known weak spots
 
 Run the automated test suite locally:
 
 ```bash
 uv run --with pytest --with aiohttp --with cryptography pytest -v tests/
-uv run --with pytest-homeassistant-custom-component pytest -q tests_ha
+uv run --python 3.14 --with-requirements requirements_test.txt pytest -q tests_ha
 node relay/worker/test_worker.mjs
 python3 tools/softap_provision.py --self-test
 node --check custom_components/openix/www/openix-card.js

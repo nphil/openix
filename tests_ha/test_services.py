@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import pytest
 
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.setup import async_setup_component
 
 from custom_components.openix.acme import CertProvisionError
 from custom_components.openix.certs import OpenixCertStore
-from custom_components.openix.const import DOMAIN
+from custom_components.openix.const import BRIGHTNESS_OPTIONS, DOMAIN, FAN_SPEED_TO_CODE
 
-from openix_harness import FakePurifier, wait_for
+from openix_harness import DEVICE_ID, FakePurifier, wait_for
 
 ACTIONS = {
     "start_pairing": {},
@@ -22,8 +23,10 @@ ACTIONS = {
 }
 
 
-async def _call(hass: HomeAssistant, action: str, data: dict | None = None) -> None:
-    await hass.services.async_call(DOMAIN, action, data or {}, blocking=True)
+async def _call(
+    hass: HomeAssistant, action: str, data: dict | None = None, context: Context | None = None
+) -> None:
+    await hass.services.async_call(DOMAIN, action, data or {}, blocking=True, context=context)
 
 
 async def test_actions_exist_without_a_config_entry_and_say_why_they_cannot_run(
@@ -44,9 +47,31 @@ async def test_actions_stay_registered_but_stop_working_when_the_entry_unloads(
     await hass.async_block_till_done()
     for action, data in ACTIONS.items():
         assert hass.services.has_service(DOMAIN, action), action
-    with pytest.raises(ServiceValidationError) as err:
-        await _call(hass, "start_pairing")
-    assert err.value.translation_key == "entry_not_loaded"
+        with pytest.raises(ServiceValidationError) as err:
+            await _call(hass, action, data)
+        assert err.value.translation_key == "entry_not_loaded", action
+
+
+async def test_a_non_admin_user_cannot_run_any_action(
+    hass: HomeAssistant, hub, hass_read_only_user
+) -> None:
+    # The pairing window hands device certificates to any LAN host, renewals spend ACME and
+    # relay rate limits, and send_attribute writes raw settings: none of it is for non-admins.
+    context = Context(user_id=hass_read_only_user.id)
+    for action, data in ACTIONS.items():
+        with pytest.raises(Unauthorized):
+            await _call(hass, action, data, context=context)
+    assert not hub.pairing_active
+
+
+async def test_an_admin_user_can_open_and_close_the_pairing_window(
+    hass: HomeAssistant, hub, hass_admin_user
+) -> None:
+    context = Context(user_id=hass_admin_user.id)
+    await _call(hass, "start_pairing", {"duration": 60}, context=context)
+    assert hub.pairing_active
+    await _call(hass, "stop_pairing", context=context)
+    assert not hub.pairing_active
 
 
 async def test_pairing_window_opens_and_closes(hass: HomeAssistant, hub) -> None:
@@ -164,3 +189,51 @@ async def test_send_attribute_rejects_bad_input_with_translated_errors(
         )
     assert other.value.translation_key == "not_an_openix_purifier"
     assert other.value.translation_placeholders == {"entity_id": "fan.not_ours"}
+
+
+async def test_an_unknown_display_brightness_is_a_translated_error(hass: HomeAssistant, hub) -> None:
+    # The select entity only offers known levels; this is the hub call any other caller makes
+    with pytest.raises(HomeAssistantError) as err:
+        await hub.async_set_display_brightness(DEVICE_ID, "blinding")
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "unsupported_brightness"
+    texts = await async_get_translations(hass, "en", "exceptions", {DOMAIN})
+    message = texts[f"component.{DOMAIN}.exceptions.unsupported_brightness.message"]
+    assert all(level in message for level in BRIGHTNESS_OPTIONS)
+
+
+async def test_an_unknown_fan_speed_is_a_translated_error(hass: HomeAssistant, hub) -> None:
+    # The fan entity only sends known speeds; this is the hub call any other caller makes
+    with pytest.raises(HomeAssistantError) as err:
+        await hub.async_set_fan_speed(DEVICE_ID, "warp")
+    assert err.value.translation_domain == DOMAIN
+    assert err.value.translation_key == "unsupported_speed"
+    texts = await async_get_translations(hass, "en", "exceptions", {DOMAIN})
+    message = texts[f"component.{DOMAIN}.exceptions.unsupported_speed.message"]
+    assert all(speed in message for speed in FAN_SPEED_TO_CODE)
+
+
+async def test_start_pairing_with_a_purifier_pairs_only_that_one_again(
+    hass: HomeAssistant, hub, online, entities
+) -> None:
+    await online(A02="1")
+    await _call(hass, "start_pairing", {"entity_id": entities.id("fan", "fan")})
+    assert hub.pairing_active and hub._pair_again_id == DEVICE_ID
+    await _call(hass, "start_pairing", {})
+    assert hub.pairing_active and hub._pair_again_id is None
+    await _call(hass, "stop_pairing")
+
+
+async def test_start_pairing_refuses_an_entity_that_cannot_be_paired_again(
+    hass: HomeAssistant, hub, online, entities
+) -> None:
+    with pytest.raises(ServiceValidationError) as err:
+        await _call(hass, "start_pairing", {"entity_id": "fan.somebody_else"})
+    assert err.value.translation_key == "not_an_openix_purifier"
+
+    await online(A02="1")
+    hub.devices[DEVICE_ID].mac_hint = ""
+    with pytest.raises(HomeAssistantError) as err:
+        await _call(hass, "start_pairing", {"entity_id": entities.id("fan", "fan")})
+    assert err.value.translation_key == "cannot_pair_again"
+    assert not hub.pairing_active

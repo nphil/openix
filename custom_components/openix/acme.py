@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import random
+import re
 import time
 from typing import Any
 
@@ -90,10 +92,34 @@ def build_rsa_csr(server_key: rsa.RSAPrivateKey, hostname: str) -> x509.Certific
     )
 
 
-def derive_relay_hostname(raw_pubkey: bytes, base_domain: str) -> str:
-    """Derive deterministic u-<12-hex>.<base_domain> from raw 32-byte Ed25519 pubkey."""
-    install_id = hashlib.sha256(raw_pubkey).hexdigest()[:12]
+# The relay operator picks how many hex digits of sha256(pubkey) go into the hostname label
+# (OPENIX_INSTALL_ID_HEX_LEN, 12..61; 12 by default). The client
+# accepts any length in that range and still requires the label to be a prefix of its own digest.
+RELAY_INSTALL_ID_HEX_LEN_MIN = 12
+RELAY_INSTALL_ID_HEX_LEN_MAX = 61  # "u-" + 61 hex = 63, the DNS label limit
+_RELAY_LABEL_RE = re.compile(r"u-([0-9a-f]+)")
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# The relay hostname becomes the CSR Common Name, which X.509 caps at 64 characters
+# (RFC 5280 ub-common-name); a longer DNS name is valid but cannot be put into a CSR.
+CERT_COMMON_NAME_MAX_LEN = 64
+# A private relay (Worker OPENIX_ACCESS_KEY) answers 401 to every request without this header.
+RELAY_ACCESS_KEY_HEADER = "X-Openix-Key"
+_RELAY_UNAUTHORIZED_MESSAGE = (
+    "Certificate relay refused the request (HTTP 401): it requires an access key, "
+    "or the configured access key is wrong."
+)
+
+
+def derive_relay_hostname(raw_pubkey: bytes, base_domain: str, hex_len: int = 12) -> str:
+    """Derive deterministic u-<hex_len hex>.<base_domain> from raw 32-byte Ed25519 pubkey."""
+    install_id = hashlib.sha256(raw_pubkey).hexdigest()[:hex_len]
     return f"u-{install_id}.{base_domain.strip('.').lower()}"
+
+
+def _is_dns_hostname(host: str) -> bool:
+    """A multi-label LDH hostname (no wildcards, paths, spaces or empty labels)."""
+    labels = host.split(".")
+    return len(host) <= 253 and len(labels) >= 2 and all(_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels)
 
 
 def validate_c545_chain(
@@ -228,10 +254,13 @@ async def request_relay_certificate(
     server_key: rsa.RSAPrivateKey,
     *,
     timeout_s: float = 95.0,
+    access_key: str = "",
 ) -> IssuedCertResult:
     """Obtain an Amazon Root CA 1 certificate from an Openix stateless relay.
 
     The server RSA private key stays strictly local; only the signed CSR is sent.
+    `access_key` (optional) goes only into the X-Openix-Key header of every relay request,
+    never into a URL, log line or error message.
     """
     base = relay_url.rstrip("/")
     raw_pub = identity_key.public_key().public_bytes(
@@ -240,15 +269,19 @@ async def request_relay_certificate(
     )
     pub_b64 = b64u(raw_pub)
     timeout = aiohttp.ClientTimeout(total=timeout_s)
+    headers = {RELAY_ACCESS_KEY_HEADER: access_key} if access_key else None
 
     # Step 1: Ask relay for base_domain / assigned deterministic hostname
     try:
         async with session.post(
             f"{base}/v1/hostname",
             json={"public_key_b64": pub_b64},
+            headers=headers,
             timeout=aiohttp.ClientTimeout(total=20.0),
         ) as resp:
             raw = await resp.text()
+            if resp.status == 401:
+                raise CertProvisionError(_RELAY_UNAUTHORIZED_MESSAGE, error_code="relay_unauthorized")
             if resp.status != 200:
                 raise CertProvisionError(
                     f"Certificate relay returned HTTP {resp.status}: {raw[:300]}",
@@ -271,8 +304,25 @@ async def request_relay_certificate(
         )
     hostname = str(info["hostname"]).strip().lower()
     base_domain = str(info.get("base_domain", "")).strip().lower()
+    if not _is_dns_hostname(hostname):
+        raise CertProvisionError(
+            f"Certificate relay at {base} returned an invalid hostname '{hostname[:100]}'",
+            error_code="relay_error",
+        )
+    if len(hostname) > CERT_COMMON_NAME_MAX_LEN:
+        raise CertProvisionError(
+            f"Certificate relay at {base} returned a hostname of {len(hostname)} characters, which is too "
+            f"long for a certificate name (at most {CERT_COMMON_NAME_MAX_LEN})",
+            error_code="relay_error",
+        )
     if base_domain:
-        expected = derive_relay_hostname(raw_pub, base_domain)
+        # The label length tells us which prefix of our digest the relay used; a label outside
+        # the allowed range is compared at the default length and so can never match.
+        label = _RELAY_LABEL_RE.fullmatch(hostname.split(".", 1)[0])
+        hex_len = len(label.group(1)) if label else RELAY_INSTALL_ID_HEX_LEN_MIN
+        if not RELAY_INSTALL_ID_HEX_LEN_MIN <= hex_len <= RELAY_INSTALL_ID_HEX_LEN_MAX:
+            hex_len = RELAY_INSTALL_ID_HEX_LEN_MIN
+        expected = derive_relay_hostname(raw_pub, base_domain, hex_len)
         if hostname != expected:
             raise CertProvisionError(
                 f"Relay returned unexpected hostname '{hostname}' (expected '{expected}')",
@@ -297,9 +347,12 @@ async def request_relay_certificate(
                 "csr_pem": csr_pem,
                 "signature_b64": sig_b64,
             },
+            headers=headers,
             timeout=timeout,
         ) as resp:
             raw = await resp.text()
+            if resp.status == 401:
+                raise CertProvisionError(_RELAY_UNAUTHORIZED_MESSAGE, error_code="relay_unauthorized")
             if resp.status == 429:
                 raise CertProvisionError(
                     "Certificate relay rate limit reached. Try again later.",
@@ -403,6 +456,30 @@ def _build_eab(
     hmac_key = b64u_decode(eab_hmac_b64u.strip())
     mac = hmac.new(hmac_key, f"{prot_b64}.{pay_b64}".encode("ascii"), hashlib.sha256).digest()
     return {"protected": prot_b64, "payload": pay_b64, "signature": b64u(mac)}
+
+
+# AWS documents 0.2 FinalizeOrder requests per second (limits page read 2026-12-22), so two orders
+# within seconds of each other can collide on a shared relay. Such a finalize is retried on the same
+# order at most twice, and only while the wait ends within FINALIZE_RETRY_WINDOW_S of the first
+# answer: the last retry then starts with at least 9 s of the shortest polling deadline (the Worker's
+# 25 s) left, which has to cover both its own answer and signing.
+# Keep in step with relay/acme_client.py and relay/worker/src/index.js.
+FINALIZE_MAX_RETRIES = 2
+FINALIZE_RETRY_WINDOW_S = 16.0
+FINALIZE_RETRY_DEFAULT_S = 5.0
+_ACME_RATE_LIMITED = b"urn:ietf:params:acme:error:rateLimited"
+_SANE_RETRY_AFTER_RE = re.compile(r"[1-9]|10")  # whole seconds
+
+
+def _is_rate_limited(status: int, body: bytes) -> bool:
+    return status == 429 or (status >= 400 and _ACME_RATE_LIMITED in body)
+
+
+def _finalize_retry_delay(headers: dict[str, str]) -> float:
+    """Seconds to wait: Retry-After if it is 1 to 10 whole seconds, else the default, plus jitter."""
+    value = next((v.strip() for k, v in headers.items() if k.lower() == "retry-after"), "")
+    base = float(value) if _SANE_RETRY_AFTER_RE.fullmatch(value) else FINALIZE_RETRY_DEFAULT_S
+    return base + random.uniform(0.5, 2.0)
 
 
 class AwsAcmeClient:
@@ -591,6 +668,8 @@ class AwsAcmeClient:
                 error_code="acme_order_failed",
             )
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + poll_timeout_s
         if order.get("status") == "ready":
             finalize_url = order.get("finalize")
             if not finalize_url:
@@ -599,7 +678,19 @@ class AwsAcmeClient:
                 )
             csr = build_rsa_csr(server_key, host)
             csr_der = csr.public_bytes(serialization.Encoding.DER)
-            f_status, _, f_raw = await self._post(finalize_url, {"csr": b64u(csr_der)})
+            finalize_payload = {"csr": b64u(csr_der)}
+            f_status, f_headers, f_raw = await self._post(finalize_url, finalize_payload)
+            # Retries and polling share the one deadline, counted from the first answer.
+            first_answer = loop.time()
+            deadline = first_answer + poll_timeout_s
+            for _ in range(FINALIZE_MAX_RETRIES):
+                if not _is_rate_limited(f_status, f_raw):
+                    break
+                delay = _finalize_retry_delay(f_headers)
+                if loop.time() + delay > first_answer + FINALIZE_RETRY_WINDOW_S:
+                    break
+                await asyncio.sleep(delay)
+                f_status, f_headers, f_raw = await self._post(finalize_url, finalize_payload)
             if f_status not in (200, 201):
                 raise CertProvisionError(
                     f"AWS ACME finalize failed ({f_status}): {f_raw.decode('utf-8', 'replace')[:350]}",
@@ -613,9 +704,13 @@ class AwsAcmeClient:
                     error_code="acme_order_failed",
                 ) from err
 
-        deadline = asyncio.get_running_loop().time() + poll_timeout_s
+        # The order is polled at least once: slow finalize retries can use up the deadline although
+        # AWS accepted the order, and only a poll can tell whether it has been signed by then. The
+        # deadline itself is not extended. Keep in step with relay/acme_client.py and
+        # relay/worker/src/index.js.
+        polled = False
         while order.get("status") in ("pending", "processing", "ready"):
-            if asyncio.get_running_loop().time() > deadline:
+            if polled and loop.time() > deadline:
                 raise CertProvisionError(
                     f"Timed out waiting for AWS ACME to sign certificate for {host}.",
                     error_code="acme_timeout",
@@ -635,6 +730,7 @@ class AwsAcmeClient:
                 raise CertProvisionError(
                     f"AWS ACME poll returned invalid JSON: {err}", error_code="acme_order_failed"
                 ) from err
+            polled = True
 
         if order.get("status") != "valid" or not order.get("certificate"):
             raise CertProvisionError(
