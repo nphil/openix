@@ -3,9 +3,12 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 workers_dev = false
 
-# Automatically binds https://openix.15ch.uk (1st-level subdomain covered by Cloudflare Free Universal SSL)
+# Every address of this relay (1st-level subdomains, covered by Cloudflare Free Universal SSL).
+# List them all: a deploy detaches custom domains that are missing here. The Poobots integration
+# (github.com/nphil/poobots) gets its certificates through poobots.15ch.uk.
 routes = [
-  { pattern = "openix.15ch.uk", custom_domain = true }
+  { pattern = "openix.15ch.uk", custom_domain = true },
+  { pattern = "poobots.15ch.uk", custom_domain = true }
 ]
 
 [vars]
