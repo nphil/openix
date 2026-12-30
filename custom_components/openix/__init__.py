@@ -99,13 +99,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 def _setup_error(
-    hass: HomeAssistant, hub: OpenixHub, err: Exception
+    hass: HomeAssistant, entry: OpenixConfigEntry, hub: OpenixHub, err: Exception
 ) -> ConfigEntryNotReady:
     """Translate a failed hub start into a retryable, readable setup error."""
     if isinstance(err, SavedDataError):
         # The broker was not tried this time, so an issue about its port may be out of date
         async_clear_start_failure(hass)
-        async_note_storage_failure(hass, file=err.file, error=str(err))
+        async_note_storage_failure(
+            hass, entry_id=entry.entry_id, file=err.file, error=str(err)
+        )
         return ConfigEntryNotReady(
             translation_domain=DOMAIN,
             translation_key="saved_data_unreadable",
@@ -142,7 +144,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> bo
         await hub.async_start()
     except Exception as err:  # noqa: BLE001
         await hub.async_stop()
-        raise _setup_error(hass, hub, err) from err
+        raise _setup_error(hass, entry, hub, err) from err
     async_clear_start_failure(hass)
     async_clear_storage_failure(hass)
 

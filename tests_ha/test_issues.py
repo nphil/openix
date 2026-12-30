@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 import pytest
 
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -206,7 +207,7 @@ def unreadable(monkeypatch: pytest.MonkeyPatch) -> set[str]:
 
     async def _load(self: Store):
         if self.key in files:
-            raise OSError("disk error")
+            raise HomeAssistantError("disk error")
         return await load(self)
 
     monkeypatch.setattr(Store, "async_load", _load)
@@ -220,9 +221,12 @@ async def _retry_minutes_later(hass: HomeAssistant, entry) -> None:
     await hass.async_block_till_done()
 
 
-@pytest.mark.parametrize("file", [STORAGE_KEY, STATE_STORAGE_KEY])
+@pytest.mark.parametrize(
+    ("file", "advice"),
+    [(STORAGE_KEY, "certificates_unreadable"), (STATE_STORAGE_KEY, "records_unreadable")],
+)
 async def test_a_saved_file_that_stays_unreadable_becomes_an_issue_until_it_can_be_read(
-    hass: HomeAssistant, config_entry, unreadable: set[str], file: str
+    hass: HomeAssistant, config_entry, unreadable: set[str], file: str, advice: str
 ) -> None:
     unreadable.add(file)
     await hass.config_entries.async_setup(config_entry.entry_id)
@@ -233,13 +237,30 @@ async def test_a_saved_file_that_stays_unreadable_becomes_an_issue_until_it_can_
     await _retry_minutes_later(hass, config_entry)
     assert _open_issues(hass) == {issues.ISSUE_SAVED_DATA_UNREADABLE}
     issue = ir.async_get(hass).async_get_issue(DOMAIN, issues.ISSUE_SAVED_DATA_UNREADABLE)
-    assert issue.translation_placeholders == {"file": file, "error": "disk error"}
+    assert issue.translation_key == advice
+    assert issue.translation_placeholders == {"file": f".storage/{file}", "error": "disk error"}
 
     unreadable.clear()
     await _retry_minutes_later(hass, config_entry)
     assert config_entry.state is ConfigEntryState.LOADED
     assert _open_issues(hass) == set()
     assert issues._FIRST_STORAGE_FAILURE_KEY not in hass.data
+
+
+async def test_the_issue_about_a_saved_file_is_hidden_while_openix_is_disabled(
+    hass: HomeAssistant, config_entry, unreadable: set[str]
+) -> None:
+    unreadable.add(STATE_STORAGE_KEY)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await _retry_minutes_later(hass, config_entry)
+    registry = ir.async_get(hass)
+    issue = registry.async_get_issue(DOMAIN, issues.ISSUE_SAVED_DATA_UNREADABLE)
+    assert issue is not None and not registry.async_is_hidden(issue)
+
+    await hass.config_entries.async_set_disabled_by(
+        config_entry.entry_id, ConfigEntryDisabler.USER
+    )
+    assert registry.async_is_hidden(issue)
 
 
 async def test_only_the_current_reason_for_a_failed_start_is_an_issue(

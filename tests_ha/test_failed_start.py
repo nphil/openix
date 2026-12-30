@@ -9,36 +9,44 @@ import pytest
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 from custom_components.openix import issues
-from custom_components.openix.certs import STORAGE_KEY, OpenixCertStore
+from custom_components.openix.certs import STORAGE_KEY
 from custom_components.openix.const import STATE_STORAGE_KEY
+from custom_components.openix.hub import _CERT_STORE
 from custom_components.openix.mqtt_server import OpenixMqttServer
 
 from conftest import async_setup_openix
 from openix_harness import DEVICE_ID, FakePurifier, wait_for
 
 
-async def _fail(*_args, **_kwargs):
-    raise OSError("simulated failure")
-
-
-def _break_certificate_loading(patch: pytest.MonkeyPatch) -> None:
-    patch.setattr(OpenixCertStore, "async_load", _fail)
-
-
 def _break_the_broker(patch: pytest.MonkeyPatch) -> None:
-    patch.setattr(OpenixMqttServer, "async_start", _fail)
+    async def _start(self: OpenixMqttServer) -> None:
+        raise OSError("simulated failure")
+
+    patch.setattr(OpenixMqttServer, "async_start", _start)
 
 
-def _break_record_loading(patch: pytest.MonkeyPatch) -> None:
+def _break_loading(patch: pytest.MonkeyPatch, file: str) -> None:
     load = Store.async_load
 
     async def _load(self: Store):
-        return await (_fail() if self.key == STATE_STORAGE_KEY else load(self))
+        if self.key == file:
+            # What a real Store makes of an OSError
+            raise HomeAssistantError("simulated failure")
+        return await load(self)
 
     patch.setattr(Store, "async_load", _load)
+
+
+def _break_certificate_loading(patch: pytest.MonkeyPatch) -> None:
+    _break_loading(patch, STORAGE_KEY)
+
+
+def _break_record_loading(patch: pytest.MonkeyPatch) -> None:
+    _break_loading(patch, STATE_STORAGE_KEY)
 
 
 @pytest.mark.parametrize(
@@ -56,6 +64,7 @@ async def test_a_failed_start_leaves_the_saved_purifier_records_untouched(
     )
     assert await hass.config_entries.async_unload(config_entry.entry_id)
     await hass.async_block_till_done()
+    del hass.data[_CERT_STORE]  # it keeps what it loaded until Home Assistant restarts
     saved = copy.deepcopy(hass_storage[STATE_STORAGE_KEY])
     assert saved["data"]["devices"][DEVICE_ID]["cert"]
 
@@ -98,3 +107,42 @@ async def test_no_purifier_can_connect_while_a_saved_file_cannot_be_read(
     assert file in reason and "simulated failure" in reason
     assert str(ports[0]) not in reason
     assert issues._FIRST_START_FAILURE_KEY not in hass.data
+
+
+# The repair issue names deleting the file as the last resort: what it promises must be true
+
+
+async def test_without_the_records_file_the_purifier_comes_back_by_itself(
+    hass: HomeAssistant, hass_storage, config_entry, online
+) -> None:
+    purifier: FakePurifier = await online(A02="1")
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    del hass_storage[STATE_STORAGE_KEY]
+
+    hub = await async_setup_openix(hass, config_entry)
+    await purifier.connect()
+    await wait_for(lambda: hub.devices[DEVICE_ID].connected)
+    pin = hub.certificate_pin(DEVICE_ID)
+    assert pin is not None and pin.origin == "adopted"
+
+
+async def test_with_a_new_device_ca_the_purifier_can_be_paired_again_as_the_same_one(
+    hass: HomeAssistant, hass_storage, config_entry, online
+) -> None:
+    purifier: FakePurifier = await online(A02="1")
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    # As after deleting openix.certs, except that the broker's own certificate stays: getting
+    # a new one needs the relay
+    del hass.data[_CERT_STORE]
+    for key in ("device_ca_cert_pem", "device_ca_key_pem", "identity_key_pem"):
+        del hass_storage[STORAGE_KEY]["data"][key]
+
+    hub = await async_setup_openix(hass, config_entry)
+    await hub.async_start_pairing(pair_again_id=DEVICE_ID)
+    try:
+        await purifier.provision(hub.auth_port)
+        await purifier.connect()
+        await wait_for(lambda: hub.get_pairing_snapshot()["newly_paired"] == [DEVICE_ID])
+    finally:
+        await hub.async_stop_pairing()
+    assert list(hub.devices) == [DEVICE_ID]

@@ -12,7 +12,7 @@ import time
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
-from .certs import CertStatus
+from .certs import STORAGE_KEY, CertStatus
 from .const import (
     CERT_MODE_MANUAL,
     DOMAIN,
@@ -180,8 +180,13 @@ def async_clear_start_failure(hass: HomeAssistant) -> None:
     ir.async_delete_issue(hass, DOMAIN, ISSUE_BROKER_NOT_RUNNING)
 
 
-def async_note_storage_failure(hass: HomeAssistant, *, file: str, error: str) -> None:
-    """A setup attempt could not load a storage file; raise the issue if it keeps happening."""
+def async_note_storage_failure(
+    hass: HomeAssistant, *, entry_id: str, file: str, error: str
+) -> None:
+    """A setup attempt could not load a storage file; raise the issue if it keeps happening.
+
+    The two files have texts of their own: what is lost by deleting one as a last resort differs.
+    """
     first = hass.data.setdefault(_FIRST_STORAGE_FAILURE_KEY, time.monotonic())
     if time.monotonic() - first < ISSUE_BROKER_DOWN_AFTER_S:
         return
@@ -189,10 +194,13 @@ def async_note_storage_failure(hass: HomeAssistant, *, file: str, error: str) ->
         hass,
         DOMAIN,
         ISSUE_SAVED_DATA_UNREADABLE,
+        config_entry_id=entry_id,  # hides it while the entry is disabled
         is_fixable=False,
         severity=ir.IssueSeverity.ERROR,
-        translation_key=ISSUE_SAVED_DATA_UNREADABLE,
-        translation_placeholders={"file": file, "error": error or "unknown"},
+        translation_key=(
+            "certificates_unreadable" if file == STORAGE_KEY else "records_unreadable"
+        ),
+        translation_placeholders={"file": f".storage/{file}", "error": error or "unknown"},
     )
 
 
