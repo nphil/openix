@@ -414,6 +414,9 @@
     "certificate_unavailable": {
       "message": "Openix could not load or obtain its broker certificate: {error}. Home Assistant will retry automatically."
     },
+    "saved_data_unreadable": {
+      "message": "Openix could not load its saved data (.storage/{file}): {error}. No purifier can connect until this works. Home Assistant will retry automatically."
+    },
     "setup_failed": {
       "message": "Openix could not start: {error}. Home Assistant will retry automatically."
     },
@@ -439,6 +442,14 @@
     "broker_not_running": {
       "title": "Openix local broker is not running",
       "description": "The local broker that your purifiers connect to could not be started on port {port} for several minutes (last error: {error}). Another program may be using that port. Free the port or choose another one with Reconfigure on the Openix integration. This message goes away by itself once the broker is running."
+    },
+    "certificates_unreadable": {
+      "title": "Openix cannot load its certificates",
+      "description": "Openix has not been able to load the file `{file}` in your Home Assistant configuration folder for several minutes (last error: {error}). It does not start without it, so no purifier can connect.\n\nCheck the disk and the permissions of the file, or restore it from a Home Assistant backup. If a newer version of Openix saved it, install that version again. If the file was damaged, Home Assistant has renamed it: the copy has `.corrupt` in its name.\n\nOnly if none of that is possible, delete the file and every `.corrupt` copy of it, and restart Home Assistant. Openix then makes new certificates and the old ones stop working: choose Reconfigure on the Openix integration to set up the certificate and hostname again, then open Configure and choose Re-pair a Purifier for each one. This message goes away by itself once Openix can start."
+    },
+    "records_unreadable": {
+      "title": "Openix cannot load its purifier records",
+      "description": "Openix has not been able to load the file `{file}` in your Home Assistant configuration folder for several minutes (last error: {error}). It does not start without it, so no purifier can connect.\n\nCheck the disk and the permissions of the file, or restore it from a Home Assistant backup. If a newer version of Openix saved it, install that version again. If the file was damaged, Home Assistant has renamed it: the copy has `.corrupt` in its name.\n\nOnly if none of that is possible, delete the file and every `.corrupt` copy of it, and restart Home Assistant. Your purifiers then reconnect by themselves, but their \"Restore after power outage\" switches are back to on, and for each purifier Openix accepts the first certificate that connects, because it no longer knows the right one. This message goes away by itself once Openix can start."
     },
     "purifier_certificate_refused": {
       "title": "{name} cannot connect",

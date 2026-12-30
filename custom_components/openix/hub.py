@@ -8,13 +8,14 @@ from collections.abc import Awaitable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+from pathlib import Path
 import re
 import secrets
 import socket
 import ssl
 import struct
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -107,6 +108,37 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+if TYPE_CHECKING:
+    _DictStore = Store[dict[str, Any]]
+else:
+    _DictStore = Store  # tests/ imports this module with a stub that takes no type parameter
+
+
+class _SavedStore(_DictStore):
+    """A `Store` that does not take a damaged file for a missing one.
+
+    Home Assistant renames a file that is not valid JSON and then reports "no data", as on a
+    first installation. Openix would make a new Device CA, or accept any certificate for the
+    purifiers it knows. The renamed copy is what still tells the two apart on the next attempt.
+    """
+
+    async def async_load(self) -> dict[str, Any] | None:
+        data = await super().async_load()
+        if data is None:
+            copy = await self.hass.async_add_executor_job(self._damaged_copy)
+            if copy is not None:
+                raise HomeAssistantError(
+                    f"the file was damaged and Home Assistant renamed it to {copy}. Restore"
+                    f" {self.key} from a backup, or delete that copy to start without it"
+                )
+        return data
+
+    def _damaged_copy(self) -> str | None:
+        path = Path(self.path)
+        copies = sorted(copy.name for copy in path.parent.glob(f"{path.name}.corrupt.*"))
+        return copies[-1] if copies else None
+
+
 def shared_cert_store(hass: HomeAssistant) -> OpenixCertStore:
     """The one certificate store of this Home Assistant, for the hub and the setup flows.
 
@@ -118,7 +150,7 @@ def shared_cert_store(hass: HomeAssistant) -> OpenixCertStore:
         # atomic_writes: fsync before the rename, so a power cut cannot lose a new broker key
         # whose certificate the purifiers already trust (helpers/storage.py, util/file.py)
         store = hass.data[_CERT_STORE] = OpenixCertStore(
-            Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
+            _SavedStore(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
         )
     return store
 
@@ -354,6 +386,14 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
     )
 
 
+class SavedDataError(Exception):
+    """One of the files in `.storage` that Openix cannot start without could not be loaded."""
+
+    def __init__(self, file: str, err: Exception) -> None:
+        super().__init__(str(err))
+        self.file = file
+
+
 class OpenixHub:
     """Manages local TLS 1.2 mTLS MQTT broker, on-demand /auth pairing, and cert renewal."""
 
@@ -371,8 +411,9 @@ class OpenixHub:
         self.auth_port = auth_port
 
         self.cert_store = shared_cert_store(hass)
-        self._state_store: Store[dict[str, Any]] = Store(
-            hass, STATE_STORAGE_VERSION, STATE_STORAGE_KEY
+        # atomic_writes: the records matter most after a power cut, which must not damage them
+        self._state_store = _SavedStore(
+            hass, STATE_STORAGE_VERSION, STATE_STORAGE_KEY, atomic_writes=True
         )
         self.mqtt_server = OpenixMqttServer(
             self.cert_store,
@@ -414,6 +455,8 @@ class OpenixHub:
         # The certificate the listeners were started with; None when they need a reload
         self._served_cert: str | None = None
         self._stopped = False
+        # Whether the broker ever ran: before that there is nothing new to save
+        self._started = False
         self._pairing_deadline: float = 0.0
         # When the last window closed. Counts from the start too: the purifier may have been
         # given its new certificate just before a restart.
@@ -504,7 +547,10 @@ class OpenixHub:
 
     async def async_start(self) -> None:
         """Load certificates & saved purifier state, then start local mTLS broker offline-first."""
-        await self.cert_store.async_load()
+        try:
+            await self.cert_store.async_load()
+        except Exception as err:  # noqa: BLE001
+            raise SavedDataError(STORAGE_KEY, err) from err
         await self._async_load_states()
         status = self.cert_store.get_status()
         # Offline-first: only block startup on internet renewal if no valid cert exists yet.
@@ -519,6 +565,7 @@ class OpenixHub:
         async_clear_all_refused_issues(self.hass)
         self._served_cert = self.cert_store.server_cert_pem
         await self.mqtt_server.async_start()
+        self._started = True
         self._stopped = False
         for dev in self.devices.values():
             self._saved_sigs[dev.device_id] = self._persist_sig(dev)
@@ -552,7 +599,10 @@ class OpenixHub:
         await self.mqtt_server.async_stop()
         if self._background_saves:
             await asyncio.gather(*self._background_saves)
-        await self._async_save_states()
+        if self._started:
+            # Also called after a failed start, when the saved records may not have been loaded:
+            # saving then would replace them with nothing
+            await self._async_save_states()
 
     async def _renewal_loop(self) -> None:
         """Keep the broker certificate fresh and the listener up, retrying quickly on failure."""
@@ -622,12 +672,15 @@ class OpenixHub:
         )
 
     async def _async_load_states(self) -> None:
-        """Restore last known purifier states & power-outage preferences from HA storage."""
+        """Restore last known purifier states & power-outage preferences from HA storage.
+
+        Raises `SavedDataError` when they cannot be read. Starting without them would accept
+        any certificate for a known purifier, record it as the right one and save over the file.
+        """
         try:
             stored = await self._state_store.async_load()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Could not load cached Openix device states: %s", err)
-            return
+            raise SavedDataError(STATE_STORAGE_KEY, err) from err
         if not isinstance(stored, dict):
             return
         self._ledger.load_enrolling(stored.get("enrolling"))

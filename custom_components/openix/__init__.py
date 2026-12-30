@@ -55,8 +55,14 @@ from .const import (
     DEFAULT_PAIRING_TIMEOUT_S,
     DOMAIN,
 )
-from .hub import OpenixHub
-from .issues import async_clear_all, async_clear_start_failure, async_note_start_failure
+from .hub import OpenixHub, SavedDataError
+from .issues import (
+    async_clear_all,
+    async_clear_start_failure,
+    async_clear_storage_failure,
+    async_note_start_failure,
+    async_note_storage_failure,
+)
 from .provisioning import (
     OpenixPairPageView,
     OpenixPairPs1View,
@@ -93,9 +99,21 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 def _setup_error(
-    hass: HomeAssistant, hub: OpenixHub, err: Exception
+    hass: HomeAssistant, entry: OpenixConfigEntry, hub: OpenixHub, err: Exception
 ) -> ConfigEntryNotReady:
     """Translate a failed hub start into a retryable, readable setup error."""
+    if isinstance(err, SavedDataError):
+        # The broker was not tried this time, so an issue about its port may be out of date
+        async_clear_start_failure(hass)
+        async_note_storage_failure(
+            hass, entry_id=entry.entry_id, file=err.file, error=str(err)
+        )
+        return ConfigEntryNotReady(
+            translation_domain=DOMAIN,
+            translation_key="saved_data_unreadable",
+            translation_placeholders={"file": err.file, "error": str(err)},
+        )
+    async_clear_storage_failure(hass)  # it got past loading them
     if isinstance(
         err, (CertProvisionError, aiohttp.ClientError, TimeoutError, ssl.SSLError)
     ):
@@ -126,8 +144,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> bo
         await hub.async_start()
     except Exception as err:  # noqa: BLE001
         await hub.async_stop()
-        raise _setup_error(hass, hub, err) from err
+        raise _setup_error(hass, entry, hub, err) from err
     async_clear_start_failure(hass)
+    async_clear_storage_failure(hass)
 
     try:
         entry.runtime_data = hub
@@ -181,8 +200,15 @@ async def async_remove_config_entry_device(
     Its certificate stops working here, so a unit that is still plugged in keeps retrying but
     stays out until it is paired again. Refusing while it is connected would mean that a device
     that should not be there could not be removed for as long as it stays connected.
+
+    Refused while Openix is not running: only the hub can drop the saved record, and that
+    would bring the purifier back at the next start.
     """
-    hub = entry.runtime_data
+    hub = get_loaded_hub(hass)
+    if hub is None:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN, translation_key="entry_not_loaded"
+        )
     # All of them: one paired twice with an older version has two, and whichever stayed behind
     # would bring the device back
     for domain, device_id in device_entry.identifiers:
