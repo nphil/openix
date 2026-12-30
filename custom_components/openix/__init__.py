@@ -55,7 +55,7 @@ from .const import (
     DEFAULT_PAIRING_TIMEOUT_S,
     DOMAIN,
 )
-from .hub import OpenixHub
+from .hub import OpenixHub, SavedRecordsError
 from .issues import async_clear_all, async_clear_start_failure, async_note_start_failure
 from .provisioning import (
     OpenixPairPageView,
@@ -100,6 +100,8 @@ def _setup_error(
         err, (CertProvisionError, aiohttp.ClientError, TimeoutError, ssl.SSLError)
     ):
         key = "certificate_unavailable"
+    elif isinstance(err, SavedRecordsError):
+        key = "saved_records_unreadable"
     elif isinstance(err, OSError):
         # Typically the MQTT port is taken; a repair issue appears if that persists
         key = "broker_start_failed"

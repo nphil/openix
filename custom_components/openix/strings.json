@@ -414,6 +414,9 @@
     "certificate_unavailable": {
       "message": "Openix could not load or obtain its broker certificate: {error}. Home Assistant will retry automatically."
     },
+    "saved_records_unreadable": {
+      "message": "Openix could not read the saved records of your purifiers (.storage/openix.device_states): {error}. No purifier can connect until they can be read. Home Assistant will retry automatically."
+    },
     "setup_failed": {
       "message": "Openix could not start: {error}. Home Assistant will retry automatically."
     },

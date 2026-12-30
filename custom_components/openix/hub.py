@@ -354,6 +354,10 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
     )
 
 
+class SavedRecordsError(Exception):
+    """The saved purifier records exist but cannot be read."""
+
+
 class OpenixHub:
     """Manages local TLS 1.2 mTLS MQTT broker, on-demand /auth pairing, and cert renewal."""
 
@@ -414,6 +418,8 @@ class OpenixHub:
         # The certificate the listeners were started with; None when they need a reload
         self._served_cert: str | None = None
         self._stopped = False
+        # Whether the broker ever ran: before that there is nothing new to save
+        self._started = False
         self._pairing_deadline: float = 0.0
         # When the last window closed. Counts from the start too: the purifier may have been
         # given its new certificate just before a restart.
@@ -519,6 +525,7 @@ class OpenixHub:
         async_clear_all_refused_issues(self.hass)
         self._served_cert = self.cert_store.server_cert_pem
         await self.mqtt_server.async_start()
+        self._started = True
         self._stopped = False
         for dev in self.devices.values():
             self._saved_sigs[dev.device_id] = self._persist_sig(dev)
@@ -552,7 +559,10 @@ class OpenixHub:
         await self.mqtt_server.async_stop()
         if self._background_saves:
             await asyncio.gather(*self._background_saves)
-        await self._async_save_states()
+        if self._started:
+            # Also called after a failed start, when the saved records may not have been loaded:
+            # saving then would replace them with nothing
+            await self._async_save_states()
 
     async def _renewal_loop(self) -> None:
         """Keep the broker certificate fresh and the listener up, retrying quickly on failure."""
@@ -622,12 +632,15 @@ class OpenixHub:
         )
 
     async def _async_load_states(self) -> None:
-        """Restore last known purifier states & power-outage preferences from HA storage."""
+        """Restore last known purifier states & power-outage preferences from HA storage.
+
+        Raises `SavedRecordsError` when they cannot be read. Starting without them would accept
+        any certificate for a known purifier, record it as the right one and save over the file.
+        """
         try:
             stored = await self._state_store.async_load()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Could not load cached Openix device states: %s", err)
-            return
+            raise SavedRecordsError(str(err)) from err
         if not isinstance(stored, dict):
             return
         self._ledger.load_enrolling(stored.get("enrolling"))
