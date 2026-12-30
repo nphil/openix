@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from custom_components.openix import issues
-from custom_components.openix.certs import OpenixCertStore
+from custom_components.openix.certs import STORAGE_KEY, OpenixCertStore
 from custom_components.openix.const import STATE_STORAGE_KEY
 from custom_components.openix.mqtt_server import OpenixMqttServer
 
@@ -77,20 +77,24 @@ async def test_a_failed_start_leaves_the_saved_purifier_records_untouched(
     await wait_for(lambda: device.connected)
 
 
-async def test_no_purifier_can_connect_while_the_saved_records_cannot_be_read(
-    hass: HomeAssistant, config_entry, ports
+@pytest.mark.parametrize(
+    ("break_start", "file"),
+    [(_break_certificate_loading, STORAGE_KEY), (_break_record_loading, STATE_STORAGE_KEY)],
+)
+async def test_no_purifier_can_connect_while_a_saved_file_cannot_be_read(
+    hass: HomeAssistant, config_entry, ports, break_start, file: str
 ) -> None:
     # Without the records, any certificate for a known MAC would be adopted as that purifier's
     with pytest.MonkeyPatch.context() as patch:
-        _break_record_loading(patch)
+        break_start(patch)
         assert not await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", ports[0])
 
-    # The reason names the records, not the port, and does not lead to the port's repair issue
+    # The reason names the file, not the port, and does not lead to the port's repair issue
     reason = str(config_entry.reason)
-    assert STATE_STORAGE_KEY in reason and "simulated failure" in reason
+    assert file in reason and "simulated failure" in reason
     assert str(ports[0]) not in reason
     assert issues._FIRST_START_FAILURE_KEY not in hass.data

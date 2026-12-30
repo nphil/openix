@@ -12,14 +12,15 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.openix import issues
 from custom_components.openix.acme import CertProvisionError
-from custom_components.openix.certs import CertStatus, OpenixCertStore
-from custom_components.openix.const import CERT_MODE_MANUAL, DOMAIN
+from custom_components.openix.certs import STORAGE_KEY, CertStatus, OpenixCertStore
+from custom_components.openix.const import CERT_MODE_MANUAL, DOMAIN, STATE_STORAGE_KEY
 
 from openix_harness import wait_for
 
@@ -195,6 +196,87 @@ async def test_a_port_that_stays_taken_becomes_an_issue_and_everything_recovers_
     await hass.async_block_till_done()
     assert _open_issues(hass) == set()
     assert issues._FIRST_START_FAILURE_KEY not in hass.data
+
+
+@pytest.fixture
+def unreadable(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The storage files that cannot be read; empty it to repair them."""
+    files: set[str] = set()
+    load = Store.async_load
+
+    async def _load(self: Store):
+        if self.key in files:
+            raise OSError("disk error")
+        return await load(self)
+
+    monkeypatch.setattr(Store, "async_load", _load)
+    return files
+
+
+async def _retry_minutes_later(hass: HomeAssistant, entry) -> None:
+    if issues._FIRST_STORAGE_FAILURE_KEY in hass.data:
+        hass.data[issues._FIRST_STORAGE_FAILURE_KEY] -= 200
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("file", [STORAGE_KEY, STATE_STORAGE_KEY])
+async def test_a_saved_file_that_stays_unreadable_becomes_an_issue_until_it_can_be_read(
+    hass: HomeAssistant, config_entry, unreadable: set[str], file: str
+) -> None:
+    unreadable.add(file)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert _open_issues(hass) == set(), "the first failure is not an issue yet"
+
+    await _retry_minutes_later(hass, config_entry)
+    assert _open_issues(hass) == {issues.ISSUE_SAVED_DATA_UNREADABLE}
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issues.ISSUE_SAVED_DATA_UNREADABLE)
+    assert issue.translation_placeholders == {"file": file, "error": "disk error"}
+
+    unreadable.clear()
+    await _retry_minutes_later(hass, config_entry)
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert _open_issues(hass) == set()
+    assert issues._FIRST_STORAGE_FAILURE_KEY not in hass.data
+
+
+async def test_only_the_current_reason_for_a_failed_start_is_an_issue(
+    hass: HomeAssistant, config_entry, ports, unreadable: set[str]
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+        blocker.bind(("0.0.0.0", ports[0]))
+        blocker.listen(1)
+        unreadable.add(STATE_STORAGE_KEY)
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await _retry_minutes_later(hass, config_entry)
+        assert _open_issues(hass) == {issues.ISSUE_SAVED_DATA_UNREADABLE}
+
+        # The file can be read again, and now the port turns out to be taken
+        unreadable.clear()
+        await _retry_minutes_later(hass, config_entry)
+        assert _open_issues(hass) == set()
+        hass.data[issues._FIRST_START_FAILURE_KEY] -= 200
+        await _retry_minutes_later(hass, config_entry)
+        assert _open_issues(hass) == {issues.ISSUE_BROKER_NOT_RUNNING}
+
+        unreadable.add(STATE_STORAGE_KEY)
+        await _retry_minutes_later(hass, config_entry)
+        assert _open_issues(hass) == set()
+
+
+async def test_removing_the_integration_removes_the_issue_about_a_saved_file(
+    hass: HomeAssistant, config_entry, unreadable: set[str]
+) -> None:
+    unreadable.add(STATE_STORAGE_KEY)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await _retry_minutes_later(hass, config_entry)
+    assert _open_issues(hass) == {issues.ISSUE_SAVED_DATA_UNREADABLE}
+    await hass.config_entries.async_remove(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert _open_issues(hass) == set()
+    assert issues._FIRST_STORAGE_FAILURE_KEY not in hass.data
 
 
 async def test_removing_the_integration_removes_its_issues(

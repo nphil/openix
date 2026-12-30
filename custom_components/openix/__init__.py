@@ -55,8 +55,14 @@ from .const import (
     DEFAULT_PAIRING_TIMEOUT_S,
     DOMAIN,
 )
-from .hub import OpenixHub, SavedRecordsError
-from .issues import async_clear_all, async_clear_start_failure, async_note_start_failure
+from .hub import OpenixHub, SavedDataError
+from .issues import (
+    async_clear_all,
+    async_clear_start_failure,
+    async_clear_storage_failure,
+    async_note_start_failure,
+    async_note_storage_failure,
+)
 from .provisioning import (
     OpenixPairPageView,
     OpenixPairPs1View,
@@ -96,12 +102,20 @@ def _setup_error(
     hass: HomeAssistant, hub: OpenixHub, err: Exception
 ) -> ConfigEntryNotReady:
     """Translate a failed hub start into a retryable, readable setup error."""
+    if isinstance(err, SavedDataError):
+        # The broker was not tried this time, so an issue about its port may be out of date
+        async_clear_start_failure(hass)
+        async_note_storage_failure(hass, file=err.file, error=str(err))
+        return ConfigEntryNotReady(
+            translation_domain=DOMAIN,
+            translation_key="saved_data_unreadable",
+            translation_placeholders={"file": err.file, "error": str(err)},
+        )
+    async_clear_storage_failure(hass)  # it got past loading them
     if isinstance(
         err, (CertProvisionError, aiohttp.ClientError, TimeoutError, ssl.SSLError)
     ):
         key = "certificate_unavailable"
-    elif isinstance(err, SavedRecordsError):
-        key = "saved_records_unreadable"
     elif isinstance(err, OSError):
         # Typically the MQTT port is taken; a repair issue appears if that persists
         key = "broker_start_failed"
@@ -130,6 +144,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenixConfigEntry) -> bo
         await hub.async_stop()
         raise _setup_error(hass, hub, err) from err
     async_clear_start_failure(hass)
+    async_clear_storage_failure(hass)
 
     try:
         entry.runtime_data = hub

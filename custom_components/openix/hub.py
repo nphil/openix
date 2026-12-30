@@ -354,8 +354,12 @@ async def async_check_dns(hostname: str, expected_ip: str | None = None) -> DnsC
     )
 
 
-class SavedRecordsError(Exception):
-    """The saved purifier records exist but cannot be read."""
+class SavedDataError(Exception):
+    """One of the files in `.storage` that Openix cannot start without could not be loaded."""
+
+    def __init__(self, file: str, err: Exception) -> None:
+        super().__init__(str(err))
+        self.file = file
 
 
 class OpenixHub:
@@ -510,7 +514,10 @@ class OpenixHub:
 
     async def async_start(self) -> None:
         """Load certificates & saved purifier state, then start local mTLS broker offline-first."""
-        await self.cert_store.async_load()
+        try:
+            await self.cert_store.async_load()
+        except Exception as err:  # noqa: BLE001
+            raise SavedDataError(STORAGE_KEY, err) from err
         await self._async_load_states()
         status = self.cert_store.get_status()
         # Offline-first: only block startup on internet renewal if no valid cert exists yet.
@@ -634,13 +641,13 @@ class OpenixHub:
     async def _async_load_states(self) -> None:
         """Restore last known purifier states & power-outage preferences from HA storage.
 
-        Raises `SavedRecordsError` when they cannot be read. Starting without them would accept
+        Raises `SavedDataError` when they cannot be read. Starting without them would accept
         any certificate for a known purifier, record it as the right one and save over the file.
         """
         try:
             stored = await self._state_store.async_load()
         except Exception as err:  # noqa: BLE001
-            raise SavedRecordsError(str(err)) from err
+            raise SavedDataError(STATE_STORAGE_KEY, err) from err
         if not isinstance(stored, dict):
             return
         self._ledger.load_enrolling(stored.get("enrolling"))

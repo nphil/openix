@@ -414,8 +414,8 @@
     "certificate_unavailable": {
       "message": "Openix could not load or obtain its broker certificate: {error}. Home Assistant will retry automatically."
     },
-    "saved_records_unreadable": {
-      "message": "Openix could not read the saved records of your purifiers (.storage/openix.device_states): {error}. No purifier can connect until they can be read. Home Assistant will retry automatically."
+    "saved_data_unreadable": {
+      "message": "Openix could not load its saved data (.storage/{file}): {error}. No purifier can connect until this works. Home Assistant will retry automatically."
     },
     "setup_failed": {
       "message": "Openix could not start: {error}. Home Assistant will retry automatically."
@@ -442,6 +442,10 @@
     "broker_not_running": {
       "title": "Openix local broker is not running",
       "description": "The local broker that your purifiers connect to could not be started on port {port} for several minutes (last error: {error}). Another program may be using that port. Free the port or choose another one with Reconfigure on the Openix integration. This message goes away by itself once the broker is running."
+    },
+    "saved_data_unreadable": {
+      "title": "Openix cannot load its saved data",
+      "description": "Openix has not been able to load the file `.storage/{file}` in your Home Assistant configuration folder for several minutes (last error: {error}). It does not start without it, so no purifier can connect.\n\nIf you went back to an older version of Openix, install the newer one again. Otherwise check the disk and the permissions of the file, or restore it from a Home Assistant backup. Do not delete the file: Openix recognises your purifiers by what is in it. This message goes away by itself once the file can be loaded."
     },
     "purifier_certificate_refused": {
       "title": "{name} cannot connect",

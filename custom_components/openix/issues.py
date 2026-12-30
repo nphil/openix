@@ -26,6 +26,7 @@ ISSUE_CERTIFICATE_EXPIRING = "certificate_expiring"
 ISSUE_CERTIFICATE_EXPIRING_MANUAL = "certificate_expiring_manual"
 ISSUE_BROKER_NOT_RUNNING = "broker_not_running"
 ISSUE_SECOND_ADDRESS = "pairing_second_address"
+ISSUE_SAVED_DATA_UNREADABLE = "saved_data_unreadable"
 # One per purifier: this prefix plus the device id
 _REFUSED_PREFIX = "purifier_refused_"
 ALL_ISSUES = (
@@ -33,12 +34,15 @@ ALL_ISSUES = (
     ISSUE_CERTIFICATE_EXPIRING_MANUAL,
     ISSUE_BROKER_NOT_RUNNING,
     ISSUE_SECOND_ADDRESS,
+    ISSUE_SAVED_DATA_UNREADABLE,
 )
 # Any device on the network can add to that list, so the text shows only so many
 _MAX_LISTED_PURIFIERS = 5
 
 # hass.data key: when the hub first failed to start (setup retries run without a hub)
 _FIRST_START_FAILURE_KEY = f"{DOMAIN}_first_start_failure"
+# The same for a storage file that cannot be loaded
+_FIRST_STORAGE_FAILURE_KEY = f"{DOMAIN}_first_storage_failure"
 
 
 def async_update_certificate_issue(
@@ -176,9 +180,32 @@ def async_clear_start_failure(hass: HomeAssistant) -> None:
     ir.async_delete_issue(hass, DOMAIN, ISSUE_BROKER_NOT_RUNNING)
 
 
+def async_note_storage_failure(hass: HomeAssistant, *, file: str, error: str) -> None:
+    """A setup attempt could not load a storage file; raise the issue if it keeps happening."""
+    first = hass.data.setdefault(_FIRST_STORAGE_FAILURE_KEY, time.monotonic())
+    if time.monotonic() - first < ISSUE_BROKER_DOWN_AFTER_S:
+        return
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        ISSUE_SAVED_DATA_UNREADABLE,
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key=ISSUE_SAVED_DATA_UNREADABLE,
+        translation_placeholders={"file": file, "error": error or "unknown"},
+    )
+
+
+def async_clear_storage_failure(hass: HomeAssistant) -> None:
+    """The storage files were loaded: forget earlier failed attempts and clear the issue."""
+    hass.data.pop(_FIRST_STORAGE_FAILURE_KEY, None)
+    ir.async_delete_issue(hass, DOMAIN, ISSUE_SAVED_DATA_UNREADABLE)
+
+
 def async_clear_all(hass: HomeAssistant) -> None:
     """Remove every Openix issue (the integration was removed)."""
     hass.data.pop(_FIRST_START_FAILURE_KEY, None)
+    hass.data.pop(_FIRST_STORAGE_FAILURE_KEY, None)
     for issue_id in ALL_ISSUES:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
     async_clear_all_refused_issues(hass)
