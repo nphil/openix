@@ -7,10 +7,12 @@ import copy
 
 import pytest
 
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
+from homeassistant.setup import async_setup_component
 
 from custom_components.openix import issues
 from custom_components.openix.certs import STORAGE_KEY
@@ -107,6 +109,34 @@ async def test_no_purifier_can_connect_while_a_saved_file_cannot_be_read(
     assert file in reason and "simulated failure" in reason
     assert str(ports[0]) not in reason
     assert issues._FIRST_START_FAILURE_KEY not in hass.data
+
+
+@pytest.mark.parametrize("why", ["failed start", "disabled"])
+async def test_a_purifier_cannot_be_deleted_while_openix_is_not_running(
+    hass: HomeAssistant, hass_ws_client, config_entry, online, why: str
+) -> None:
+    # Its saved record would stay behind and bring it back at the next start
+    await online(A02="1")
+    registry = dr.async_get(hass)
+    (device,) = dr.async_entries_for_config_entry(registry, config_entry.entry_id)
+    assert await async_setup_component(hass, "config", {})
+    client = await hass_ws_client(hass)
+    with pytest.MonkeyPatch.context() as patch:
+        if why == "disabled":
+            await hass.config_entries.async_set_disabled_by(
+                config_entry.entry_id, ConfigEntryDisabler.USER
+            )
+        else:
+            _break_the_broker(patch)
+            await hass.config_entries.async_reload(config_entry.entry_id)
+        await hass.async_block_till_done()
+        await client.send_json_auto_id(
+            {"type": "config/device_registry/remove", "device_id": device.id}
+        )
+        answer = await client.receive_json()
+    assert not answer["success"]
+    assert answer["error"]["translation_key"] == "entry_not_loaded"
+    assert registry.async_get(device.id) is not None
 
 
 # The repair issue names deleting the file as the last resort: what it promises must be true

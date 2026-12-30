@@ -200,8 +200,15 @@ async def async_remove_config_entry_device(
     Its certificate stops working here, so a unit that is still plugged in keeps retrying but
     stays out until it is paired again. Refusing while it is connected would mean that a device
     that should not be there could not be removed for as long as it stays connected.
+
+    Refused while Openix is not running: only the hub can drop the saved record, and that
+    would bring the purifier back at the next start.
     """
-    hub = entry.runtime_data
+    hub = get_loaded_hub(hass)
+    if hub is None:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN, translation_key="entry_not_loaded"
+        )
     # All of them: one paired twice with an older version has two, and whichever stayed behind
     # would bring the device back
     for domain, device_id in device_entry.identifiers:
