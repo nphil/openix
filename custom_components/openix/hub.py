@@ -8,13 +8,14 @@ from collections.abc import Awaitable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+from pathlib import Path
 import re
 import secrets
 import socket
 import ssl
 import struct
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -107,6 +108,37 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+if TYPE_CHECKING:
+    _DictStore = Store[dict[str, Any]]
+else:
+    _DictStore = Store  # tests/ imports this module with a stub that takes no type parameter
+
+
+class _SavedStore(_DictStore):
+    """A `Store` that does not take a damaged file for a missing one.
+
+    Home Assistant renames a file that is not valid JSON and then reports "no data", as on a
+    first installation. Openix would make a new Device CA, or accept any certificate for the
+    purifiers it knows. The renamed copy is what still tells the two apart on the next attempt.
+    """
+
+    async def async_load(self) -> dict[str, Any] | None:
+        data = await super().async_load()
+        if data is None:
+            copy = await self.hass.async_add_executor_job(self._damaged_copy)
+            if copy is not None:
+                raise HomeAssistantError(
+                    f"the file was damaged and Home Assistant renamed it to {copy}. Restore"
+                    f" {self.key} from a backup, or delete that copy to start without it"
+                )
+        return data
+
+    def _damaged_copy(self) -> str | None:
+        path = Path(self.path)
+        copies = sorted(copy.name for copy in path.parent.glob(f"{path.name}.corrupt.*"))
+        return copies[-1] if copies else None
+
+
 def shared_cert_store(hass: HomeAssistant) -> OpenixCertStore:
     """The one certificate store of this Home Assistant, for the hub and the setup flows.
 
@@ -118,7 +150,7 @@ def shared_cert_store(hass: HomeAssistant) -> OpenixCertStore:
         # atomic_writes: fsync before the rename, so a power cut cannot lose a new broker key
         # whose certificate the purifiers already trust (helpers/storage.py, util/file.py)
         store = hass.data[_CERT_STORE] = OpenixCertStore(
-            Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
+            _SavedStore(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
         )
     return store
 
@@ -379,8 +411,9 @@ class OpenixHub:
         self.auth_port = auth_port
 
         self.cert_store = shared_cert_store(hass)
-        self._state_store: Store[dict[str, Any]] = Store(
-            hass, STATE_STORAGE_VERSION, STATE_STORAGE_KEY
+        # atomic_writes: the records matter most after a power cut, which must not damage them
+        self._state_store = _SavedStore(
+            hass, STATE_STORAGE_VERSION, STATE_STORAGE_KEY, atomic_writes=True
         )
         self.mqtt_server = OpenixMqttServer(
             self.cert_store,

@@ -325,7 +325,7 @@ automation:
 3. Remove Openix in HACS and restart Home Assistant.
 4. Remove the local DNS record you added on your router, and the `homekit:` lines if you added them.
 
-Home Assistant keeps the hub's identity and the purifiers' saved state in `.storage/openix.certs` and `.storage/openix.device_states`. That is on purpose: adding Openix again brings the same purifiers back without pairing them again. Delete those two files if you want nothing left behind.
+Home Assistant keeps the hub's identity and the purifiers' saved state in `.storage/openix.certs` and `.storage/openix.device_states`. That is on purpose: adding Openix again brings the same purifiers back without pairing them again. Delete those two files, and any copy of them with `.corrupt` in its name, if you want nothing left behind.
 
 ---
 
