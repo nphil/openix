@@ -10,6 +10,6 @@
 # The bluetooth extra is needed although Openix does not use Bluetooth: the harness
 # fixtures patch habluetooth, and only the extra pins a matching version (measured
 # 2026-12-21 on 2026.12.2: all 126 tests error at setup without it).
-pytest-homeassistant[bluetooth]==2026.12.3
+pytest-homeassistant[bluetooth]==2026.12.4
 pytest-cov
 mypy
